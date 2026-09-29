@@ -1,0 +1,21 @@
+[project]
+name = "bio-fcgr-pfcgr"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "osten-antonio", email = "ostenantonio1@gmail.com" }
+]
+requires-python = ">=3.11"
+dependencies = [
+    "matplotlib>=3.11.2",
+    "pandas>=3.0.6",
+    "zstandard>=0.25.0",
+]
+
+[project.scripts]
+bio-fcgr-pfcgr = "bio_fcgr_pfcgr:main"
+
+[build-system]
+requires = ["uv_build>=0.12.15,<0.13.0"]
+build-backend = "uv_build"
