@@ -13,3 +13,4 @@ wheels/
 # Datasets/archives
 *.xz
 *.zst
+*.csv
