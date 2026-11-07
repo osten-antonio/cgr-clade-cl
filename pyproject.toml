@@ -10,10 +10,17 @@ requires-python = ">=3.11"
 dependencies = [
     "biopython>=1.88",
     "matplotlib>=3.11.2",
+    "numpy>=2.4.6",
     "pandas>=3.0.6",
     "scikit-learn>=1.9.1",
+    "scipy>=1.17.1",
     "zstandard>=0.25.0",
 ]
 
 [project.scripts]
 bio-fcgr-pfcgr = "bio_fcgr_pfcgr:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]

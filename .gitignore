@@ -14,3 +14,7 @@ wheels/
 *.xz
 *.zst
 *.csv
+
+# Local only
+docs/
+*.npz

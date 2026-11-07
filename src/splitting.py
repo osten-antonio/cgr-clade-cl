@@ -1,4 +1,5 @@
 import argparse
+import lzma
 from collections import defaultdict
 from io import TextIOWrapper
 from pathlib import Path
@@ -43,7 +44,7 @@ OUTPUT_COLUMNS = [
 # Sequences are uppercased before counting, so ACGTU covers the full valid
 # alphabet; anything that survives the translate is ambiguous (N, IUPAC
 # codes, gaps, junk). N counts as ambiguous because k-mer windows break on it.
-DEL_CHARS = b"ACGU"
+DEL_CHARS = b"ACGTU"
 DATE_PATTERN = r"\d{4}(?:-\d{2}(?:-\d{2})?)?"
 
 
@@ -65,6 +66,8 @@ def load_metadata(path):
 
 def open_fasta_text(path):
     """Open a FASTA as a text stream for SeqIO, transparently un-zst'ing."""
+    if Path(path).suffix == ".xz":
+        return lzma.open(path, "rt", encoding="utf-8", errors="ignore")
     if Path(path).suffix == ".zst":
         reader = zstd.ZstdDecompressor().stream_reader(Path(path).open("rb"))
         return TextIOWrapper(reader, encoding="utf-8", errors="ignore")
