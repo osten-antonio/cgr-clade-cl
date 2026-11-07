@@ -4,6 +4,7 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 
+from encode_sample import load_encodings
 from encoding import CHANNELS
 
 PANELS = ("FCGR", *(f"PFCGR {c}" for c in CHANNELS))
@@ -20,11 +21,11 @@ def panels(fcgr_img, pfcgr_img):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--encodings", type=Path, default=Path("data/sample/encodings.npz"))
+    parser.add_argument("--sample-dir", type=Path, default=Path("data/sample"))
     parser.add_argument("--out-dir", type=Path, default=Path("docs/images/encodings"))
     args = parser.parse_args()
 
-    data = np.load(args.encodings)
+    data = load_encodings(args.sample_dir)
     clades = list(dict.fromkeys(data["clade"]))
     args.out_dir.mkdir(parents=True, exist_ok=True)
 

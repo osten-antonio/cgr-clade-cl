@@ -3,8 +3,8 @@ import re
 from pathlib import Path
 
 import matplotlib.pyplot as plt
-import numpy as np
 
+from encode_sample import load_encodings
 from encoding import CHANNELS
 from plot_sample import minmax
 
@@ -21,11 +21,11 @@ def save(img, path):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--encodings", type=Path, default=Path("data/sample/encodings.npz"))
+    parser.add_argument("--sample-dir", type=Path, default=Path("data/sample"))
     parser.add_argument("--out-dir", type=Path, default=Path("docs/images/encodings"))
     args = parser.parse_args()
 
-    data = np.load(args.encodings)
+    data = load_encodings(args.sample_dir)
     n_files = 0
     for strain, clade, fcgr_img, pfcgr_img in zip(data["strain"], data["clade"], data["fcgr"], data["pfcgr"]):
         folder = args.out_dir / safe_name(clade)
