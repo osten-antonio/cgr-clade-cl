@@ -14,11 +14,20 @@ dependencies = [
     "pandas>=3.0.6",
     "scikit-learn>=1.9.1",
     "scipy>=1.17.1",
+    "timm>=1.0.31",
+    "torch>=2.15.0",
+    "torchvision>=0.29.2",
     "zstandard>=0.25.0",
 ]
 
 [project.scripts]
 bio-fcgr-pfcgr = "bio_fcgr_pfcgr:main"
+
+[project.optional-dependencies]
+monitoring = [
+    "tensorboard>=2.21.0",
+    "tqdm>=4.70.1",
+]
 
 [dependency-groups]
 dev = [
