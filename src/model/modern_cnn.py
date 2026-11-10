@@ -12,7 +12,7 @@ class ConvNeXtT(nn.Module):
 
     def __init__(self, num_classes=10, positional=False):
         super(ConvNeXtT, self).__init__()
-        self.model = torchvision.models.convnext_tiny(weights=None, pretrained=False)
+        self.model = torchvision.models.convnext_tiny(weights=None)
         stem = self.model.features[0]
         conv = stem[0]
         stem[0] = nn.Conv2d(
@@ -31,10 +31,9 @@ class ConvNeXtT(nn.Module):
         return self.model(x)
 
 if __name__ == "__main__":
-    SAMPLE_DIR = Path(__file__).resolve().parents[2] / "data" / "sample"
+    from demo_data import demo_batch
 
-    fcgr = torch.from_numpy(np.load(SAMPLE_DIR / "fcgr.npy"))
-    pfcgr = torch.from_numpy(np.load(SAMPLE_DIR / "pfcgr.npy"))
+    fcgr, pfcgr = demo_batch()
 
     m_fcgr = ConvNeXtT(num_classes=10, positional=False)
     m_pfcgr = ConvNeXtT(num_classes=10, positional=True)

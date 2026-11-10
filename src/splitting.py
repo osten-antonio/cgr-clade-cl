@@ -1,4 +1,3 @@
-import argparse
 import lzma
 from collections import defaultdict
 from io import TextIOWrapper
@@ -19,6 +18,7 @@ TEST_FRAC = 0.15
 TRAIN_CAP = 5_000
 MERGE_THRESHOLD_FRAC = 0.05
 MIN_PER_CLADE = 6  # ADASYN n_neighbors (5) + 1
+# TODO(§4.5): n_neighbours is tuned; set this to the largest searched value + 1 once the grid is fixed.
 BALANCE_COLUMN = "region"
 
 SIG_COLUMNS = ["deletions", "insertions", "substitutions", "aaSubstitutions"]
@@ -162,33 +162,45 @@ def balanced_subsample(positions, strata, cap, rng):
     return np.sort(np.asarray(picked, dtype=np.int64))
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--metadata", type=Path, default=Path("data/metadata.tsv.zst"))
-    parser.add_argument("--fasta", type=Path, default=Path("data/sequences.fasta.zst"))
-    parser.add_argument("--out-dir", type=Path, default=Path("data/stages"))
-    parser.add_argument("--fasta-out",type=Path, default=Path("data/stages/sequences.fasta.zst"))
-    args = parser.parse_args()
-    fasta_out = args.fasta_out or args.out_dir / "sequences.fasta.zst"
+def cap_per_clade(part, cap, rng):
+    clade_vals = part["Nextstrain_clade"].to_numpy()
+    region_vals = part[BALANCE_COLUMN].to_numpy()
+    keep = []
+    for clade in pd.unique(clade_vals):
+        positions = np.flatnonzero(clade_vals == clade)
+        if len(positions) > cap:
+            positions = balanced_subsample(positions, region_vals, cap, rng)
+        keep.append(positions)
+    return part.iloc[np.sort(np.concatenate(keep))] if keep else part
 
-    # preprocess
+
+def split_stages(metadata, fasta, out_dir, max_per_clade=None):
+    """Write {phase}_{split}.csv.zst manifests and a filtered FASTA; return [(phase, split), ...] in order.
+
+    max_per_clade additionally caps every split per clade (small runs only).
+    """
+    if max_per_clade is not None and max_per_clade < MIN_PER_CLADE:
+        raise ValueError(f"max_per_clade must be >= {MIN_PER_CLADE} (ADASYN minimum)")
+    train_cap = TRAIN_CAP if max_per_clade is None else min(TRAIN_CAP, max_per_clade)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    fasta_out = out_dir / "sequences.fasta.zst"
+
     print("loading metadata ...")
-    df = load_metadata(args.metadata)
+    df = load_metadata(metadata)
     print(f"  {len(df):,} rows after QC + dedup")
 
     print("scanning fasta")
-    stats = scan_fasta(args.fasta, df["strain"].tolist())
-    df = df.merge(stats, on="strain", how="inner")  # need a matched sequence
+    stats = scan_fasta(fasta, df["strain"].tolist())
+    df = df.merge(stats, on="strain", how="inner")
     df = df[df["seq_length"] >= MIN_GENOME_LENGTH]
     print(f"  {len(df):,} rows matched to full-length genomes (>= {MIN_GENOME_LENGTH:,} bp)")
 
-    # drop undateable rows and assign a phase (year) to each row
     df = df[df["date"].str.fullmatch(DATE_PATTERN, na=False)]
     df["phase"] = df["date"].str[:4]
     df = df[df["phase"].astype(int).between(MIN_YEAR, MAX_YEAR)]
     df[BALANCE_COLUMN] = df[BALANCE_COLUMN].fillna("")
 
-    # bucket into yearly phases
     counts = df["phase"].value_counts()
     core = [s for y in map(str, range(MIN_YEAR, MAX_YEAR)) if (s := counts.get(y, 0)) > 0]
     mean_core = float(np.mean(core)) if core else 0.0
@@ -196,9 +208,9 @@ if __name__ == "__main__":
         df.loc[df["phase"] == str(MAX_YEAR), "phase"] = str(MAX_YEAR - 1)
         print(
             f"  merged partial {MAX_YEAR} window into {MAX_YEAR - 1} "
-            f"({counts[str(MAX_YEAR)]:,} < {MERGE_THRESHOLD_FRAC:.0%} of mean stage size {mean_core:,.0f})"
+            f"({counts.get(str(MAX_YEAR), 0):,} < {MERGE_THRESHOLD_FRAC:.0%} of mean stage size {mean_core:,.0f})"
         )
-    phase_order = sorted(df["phase"].unique(), key=lambda p: int(str(p)[:4]))
+    phase_order = sorted(df["phase"].unique(), key=int)
 
     # Stage-clades that can never meet the ADASYN minimum are dropped first.
     size = df.groupby(["phase", "Nextstrain_clade"], observed=True)["strain"].transform("size")
@@ -206,13 +218,11 @@ if __name__ == "__main__":
     df = df[size >= MIN_PER_CLADE]
     print(f"  dropped {n_small_pairs:,} stage-clades below {MIN_PER_CLADE} real sequences")
 
-    # split 7.5:1.5:1.5, downsample only train
     df = df.reset_index(drop=True)
     rng = np.random.default_rng(SEED)
     summary_rows = []
     manifest_strains = set()
-    out_dir = args.out_dir
-    out_dir.mkdir(parents=True, exist_ok=True)
+    keys = []
     for phase in phase_order:
         sub = df.loc[df["phase"] == phase].reset_index(drop=True)
         labels = sub["Nextstrain_clade"].to_numpy()
@@ -229,58 +239,36 @@ if __name__ == "__main__":
             random_state=SEED,
         )
 
-        # Stratification may still leave a train clade below the ADASYN
-        # minimum (e.g. 7 rows -> 5/1/1); drop such stage-clades
-        train = sub.iloc[train_pos]
-        vc = train["Nextstrain_clade"].value_counts()
+        # Stratification may still leave a train clade below the ADASYN minimum (e.g. 7 -> 5/1/1).
+        vc = pd.Series(labels[train_pos]).value_counts()
         small_clades = vc[vc < MIN_PER_CLADE].index
         if len(small_clades):
-            train = train[~train["Nextstrain_clade"].isin(small_clades)]
+            train_pos = train_pos[~np.isin(labels[train_pos], small_clades)]
             val_pos = val_pos[~np.isin(labels[val_pos], small_clades)]
             test_pos = test_pos[~np.isin(labels[test_pos], small_clades)]
-            n_small_pairs += len(small_clades)
-        train = train.reset_index(drop=True)
 
-        # Train-only 5,000/clade cap, balanced across regions.
-        clade_vals = train["Nextstrain_clade"].to_numpy()
-        region_vals = train[BALANCE_COLUMN].to_numpy()
-        keep = []
-        for clade in pd.unique(clade_vals):
-            positions = np.flatnonzero(clade_vals == clade)
-            if len(positions) > TRAIN_CAP:
-                positions = balanced_subsample(positions, region_vals, TRAIN_CAP, rng)
-            keep.append(positions)
-        train = train.iloc[np.sort(np.concatenate(keep))]
+        parts = {
+            "train": cap_per_clade(sub.iloc[np.sort(train_pos)], train_cap, rng),
+            "val": sub.iloc[np.sort(val_pos)],
+            "test": sub.iloc[np.sort(test_pos)],
+        }
+        if max_per_clade is not None:
+            parts["val"] = cap_per_clade(parts["val"], max_per_clade, rng)
+            parts["test"] = cap_per_clade(parts["test"], max_per_clade, rng)
 
-        # One manifest per phase x split; every strain must land in the
-        # filtered FASTA, so accumulate them for the write pass.
-        for split, part in (
-            ("train", train),
-            ("val", sub.iloc[val_pos]),
-            ("test", sub.iloc[test_pos]),
-        ):
+        for split, part in parts.items():
             part = part.assign(split=split, phase=phase)[OUTPUT_COLUMNS]
             part.to_csv(out_dir / f"{phase}_{split}.csv.zst", index=False, compression="zstd")
             manifest_strains.update(part["strain"])
+            keys.append((phase, split))
             summary_rows.append(
-                {
-                    "phase": phase,
-                    "split": split,
-                    "sequences": len(part),
-                    "clades": part["Nextstrain_clade"].nunique(),
-                }
+                {"phase": phase, "split": split, "sequences": len(part), "clades": part["Nextstrain_clade"].nunique()}
             )
-        print(f"  phase {phase}: {len(train):,} train / {len(val_pos):,} val / {len(test_pos):,} test")
 
-    # filtered FASTA of exactly the manifest strains
     print(f"writing filtered fasta to {fasta_out} ...")
-    n_written, n_missing = write_filtered_fasta(args.fasta, fasta_out, manifest_strains)
-    print(f"  wrote {n_written:,} sequences; {n_missing:,} manifest strains not in source fasta")
-    if n_written != len(manifest_strains):
-        raise RuntimeError(
-            f"fasta write mismatch: wrote {n_written:,}, manifest has {len(manifest_strains):,}"
-        )
+    n_written, n_missing = write_filtered_fasta(fasta, fasta_out, manifest_strains)
+    if n_written != len(manifest_strains) or n_missing:
+        raise RuntimeError(f"fasta write mismatch: wrote {n_written:,}, manifest has {len(manifest_strains):,}")
 
-    print("\nsplit summary")
     print(pd.DataFrame(summary_rows).to_string(index=False))
-    print(f"\nmanifests written to {out_dir}")
+    return keys

@@ -1,7 +1,7 @@
 [project]
 name = "bio-fcgr-pfcgr"
 version = "0.1.0"
-description = "Add your description here"
+description = "FCGR vs PFCGR encodings for continual SARS-CoV-2 clade classification"
 readme = "README.md"
 authors = [
     { name = "osten-antonio", email = "ostenantonio1@gmail.com" }
@@ -19,9 +19,6 @@ dependencies = [
     "torchvision>=0.29.2",
     "zstandard>=0.25.0",
 ]
-
-[project.scripts]
-bio-fcgr-pfcgr = "bio_fcgr_pfcgr:main"
 
 [project.optional-dependencies]
 monitoring = [

@@ -1,9 +1,9 @@
-import argparse
 import json
 from pathlib import Path
 
 import numpy as np
-import pandas as pd
+
+from encode import ENCODINGS, array_path, load_manifest
 
 COUNT, MEAN, STD = 0, 1, 2
 CHUNK = 1024
@@ -55,24 +55,18 @@ def load_stats(path):
     return json.loads(path.read_text())
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--fit-dir", type=Path, default=Path("data/sample"))
-    parser.add_argument("--apply-dirs", type=Path, nargs="*", default=None)
-    args = parser.parse_args()
-    apply_dirs = args.apply_dirs or [args.fit_dir]
-
-    for name in ("fcgr", "pfcgr"):
-        fit_images = np.load(args.fit_dir / f"{name}.npy", mmap_mode="r")
-        fit_lengths = pd.read_csv(args.fit_dir / "manifest.csv")["seq_length"].to_numpy()
-        stats = fit(fit_images, fit_lengths)
-        save_stats(stats, args.fit_dir / f"{name}_scaler.json")
-        print(f"{name}: fitted on {args.fit_dir} ({len(fit_images)} genomes)")
-        print(f"  mean {np.round(stats['mean'], 4).tolist()}")
-        print(f"  std  {np.round(stats['std'], 4).tolist()}")
-
-        for target in apply_dirs:
-            images = np.load(target / f"{name}.npy", mmap_mode="r")
-            lengths = pd.read_csv(target / "manifest.csv")["seq_length"].to_numpy()
-            out = transform(images, lengths, stats, target / f"{name}_scaled.npy")
-            print(f"  wrote {target / f'{name}_scaled.npy'} {out.shape}")
+def scale_stages(stage_dir, raw_dir, scaled_dir, keys):
+    """Fit on the first key (first phase's train split), freeze, and apply to every phase/split."""
+    scaled_dir = Path(scaled_dir)
+    scaled_dir.mkdir(parents=True, exist_ok=True)
+    fit_key = keys[0]
+    lengths = {key: load_manifest(stage_dir, key)["seq_length"].to_numpy() for key in keys}
+    for name in ENCODINGS:
+        stats = fit(np.load(array_path(raw_dir, fit_key, name), mmap_mode="r"), lengths[fit_key])
+        stats["fitted_on"] = "_".join(fit_key)
+        save_stats(stats, scaled_dir / f"{name}_scaler.json")
+        print(f"  {name}: fitted on {stats['fitted_on']}, mean {np.round(stats['mean'], 4).tolist()}")
+        for key in keys:
+            raw = np.load(array_path(raw_dir, key, name), mmap_mode="r")
+            transform(raw, lengths[key], stats, array_path(scaled_dir, key, name))
+    print(f"  scaled {len(keys)} phase/split arrays into {scaled_dir}")

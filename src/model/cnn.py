@@ -12,7 +12,7 @@ class ResNet50(nn.Module):
 
     def __init__(self, num_classes=10, positional=False):
         super(ResNet50, self).__init__()
-        self.model = torchvision.models.resnet50(weights=None, pretrained=False)
+        self.model = torchvision.models.resnet50(weights=None)
         
         # adapt first conv layer to accept 1 or 5 channels
         self.model.conv1 = nn.Conv2d(
@@ -26,9 +26,9 @@ class ResNet50(nn.Module):
         return self.model(x)
 
 if __name__ == "__main__":
-    SAMPLE_DIR = Path(__file__).resolve().parents[2] / "data" / "sample"
-    fcgr = torch.from_numpy(np.load(SAMPLE_DIR / "fcgr.npy"))
-    pfcgr = torch.from_numpy(np.load(SAMPLE_DIR / "pfcgr.npy"))
+    from demo_data import demo_batch
+
+    fcgr, pfcgr = demo_batch()
 
     m_fcgr = ResNet50(num_classes=10, positional=False)
     m_pfcgr = ResNet50(num_classes=10, positional=True)

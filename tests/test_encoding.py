@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from encoding import kmer_windows, pfcgr, pixel_index, positional_moments  # noqa: E402
 
-SAMPLE_FASTA = Path(__file__).resolve().parents[1] / "data" / "sample" / "sequences.fasta.zst"
+STAGE_FASTA = Path(__file__).resolve().parents[1] / "data" / "stages" / "sequences.fasta.zst"
 
 
 def random_seq(rng, length, alphabet="ACGT", n_frac=0.0):
@@ -85,12 +85,12 @@ def test_fcgr_matches_complexcgr(k, n_frac):
 
 
 def test_fcgr_matches_complexcgr_on_real_genome():
-    if not SAMPLE_FASTA.exists():
-        pytest.skip("run src/sample.py first")
+    if not STAGE_FASTA.exists():
+        pytest.skip("run main.py first")
     from splitting import open_fasta_text
     from Bio import SeqIO
 
-    with open_fasta_text(SAMPLE_FASTA) as fh:
+    with open_fasta_text(STAGE_FASTA) as fh:
         record = next(SeqIO.parse(fh, "fasta"))
     seq = "".join(b if b in "ACGT" else "N" for b in str(record.seq).upper())
     np.testing.assert_array_equal(pfcgr(seq)[0], complexcgr_fcgr(seq, 6))

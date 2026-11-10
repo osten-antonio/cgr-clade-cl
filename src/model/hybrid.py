@@ -25,9 +25,9 @@ class CoAtNet0(nn.Module):
         return self.model(x)
 
 if __name__ == "__main__":
-    SAMPLE_DIR = Path(__file__).resolve().parents[2] / "data" / "sample"
-    fcgr = torch.from_numpy(np.load(SAMPLE_DIR / "fcgr.npy"))
-    pfcgr = torch.from_numpy(np.load(SAMPLE_DIR / "pfcgr.npy"))
+    from demo_data import demo_batch
+
+    fcgr, pfcgr = demo_batch()
 
     m_fcgr = CoAtNet0(num_classes=10, positional=False)
     m_pfcgr = CoAtNet0(num_classes=10, positional=True)

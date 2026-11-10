@@ -1,0 +1,96 @@
+import argparse
+import sys
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
+
+from encode import discover_keys, encode_stages  # noqa: E402
+from scaling import scale_stages  # noqa: E402
+from splitting import split_stages  # noqa: E402
+from visualize import plot_stages  # noqa: E402
+
+DATASETS = {
+    "open100k": ("https://data.nextstrain.org/files/ncov/open/100k", "metadata.tsv.xz", "sequences.fasta.xz"),
+    "open": ("https://data.nextstrain.org/files/ncov/open", "metadata.tsv.zst", "sequences.fasta.zst"),
+}
+STEPS = ("split", "encode", "scale")
+
+
+def fetch(dataset, data_dir):
+    base, *names = DATASETS[dataset]
+    folder = Path(data_dir) / dataset
+    folder.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for name in names:
+        dest = folder / name
+        if not dest.exists():
+            print(f"downloading {base}/{name} ...")
+            urllib.request.urlretrieve(f"{base}/{name}", dest)
+        paths.append(dest)
+    # TODO(§4.1): store the snapshot date/version of each download so it can be reported with the results.
+    return paths
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="SARS-CoV-2 stages -> FCGR/PFCGR encodings -> frozen scaling")
+    parser.add_argument("--dataset", choices=DATASETS, default="open100k", help="Nextstrain open snapshot to download")
+    parser.add_argument("--metadata", type=Path, help="custom metadata TSV (overrides --dataset)")
+    parser.add_argument("--fasta", type=Path, help="custom FASTA (overrides --dataset)")
+    parser.add_argument("--data-dir", type=Path, default=Path("data"))
+    parser.add_argument("--max-per-clade", type=int, help="cap every phase/clade/split, for small algorithm runs")
+    parser.add_argument("--steps", nargs="+", choices=STEPS, default=list(STEPS))
+    parser.add_argument("--plots", action="store_true", help="overview + per-genome PNGs (small runs only)")
+    parser.add_argument("--plots-dir", type=Path, default=Path("docs/images/encodings"))
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
+    stage_dir = args.data_dir / "stages"
+    raw_dir = args.data_dir / "encoded" / "raw"
+    scaled_dir = args.data_dir / "encoded" / "scaled"
+
+    if "split" in args.steps:
+        if (args.metadata is None) != (args.fasta is None):
+            raise SystemExit("--metadata and --fasta must be given together")
+        metadata, fasta = (args.metadata, args.fasta) if args.metadata else fetch(args.dataset, args.data_dir)
+        print("[1/3] split into yearly phases")
+        keys = split_stages(metadata, fasta, stage_dir, args.max_per_clade)
+    else:
+        keys = discover_keys(stage_dir)
+    if not keys:
+        raise SystemExit(f"no manifests in {stage_dir}; run the split step first")
+
+    if "encode" in args.steps:
+        print("[2/3] encode FCGR + PFCGR")
+        encode_stages(stage_dir, keys, raw_dir)
+
+    if "scale" in args.steps:
+        print("[3/3] scale with statistics frozen on the first phase's train split")
+        scale_stages(stage_dir, raw_dir, scaled_dir, keys)
+
+    # TODO(§4.2): ADASYN per phase on the scaled train arrays only: lift clades with < 1,000 real
+    #  images to 1,000, keep val/test real, and write a tag marking every synthetic row.
+
+    # TODO(§4.5): randomised hyperparameter search per architecture x encoding on a stratified subset
+    #  of the first phase's train/val (lr, weight decay, batch size, schedule, ADASYN n_neighbours),
+    #  equal trial budget, macro-F1 criterion, stratified 5-fold CV (§4.1), then freeze the settings.
+
+    # TODO(§4.4/§4.6): joint upper bound and per-phase fine-tuning lower bound for the 5 models in
+    #  src/model/, then the continual runs: carry weights across phases, extend the output layer for
+    #  new clades, class-balanced random replay buffer of real images (size fixed in advance).
+
+    # TODO(§4.6): after each phase evaluate on the test splits of all phases so far (seen clades only):
+    #  average incremental macro-F1, forgetting, feature retention via linear probe, per-clade recall.
+
+    # TODO(§4.7): Friedman + Nemenyi across architectures, per-architecture Wilcoxon FCGR vs PFCGR
+    #  with Holm correction, McNemar or bootstrap CI on macro-F1, plus params/FLOPs/latency for RQ2.
+
+    if args.plots:
+        print("plots")
+        plot_stages(stage_dir, raw_dir, keys, args.plots_dir)
+
+
+if __name__ == "__main__":
+    main()
