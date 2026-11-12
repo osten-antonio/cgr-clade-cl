@@ -16,9 +16,12 @@ MIN_GENOME_LENGTH = 25_000
 VAL_FRAC = 0.15
 TEST_FRAC = 0.15
 TRAIN_CAP = 5_000
+VAL_TEST_CAP = 1_000
 MERGE_THRESHOLD_FRAC = 0.05
-MIN_PER_CLADE = 6  # ADASYN n_neighbors (5) + 1
-# TODO(§4.5): n_neighbours is tuned; set this to the largest searched value + 1 once the grid is fixed.
+# Stratified 15/15 split needs >= 2 members per clade for the train/hold cut and
+# >= 2 inside the hold-out for the val/test cut; sklearn's rounding makes 4 the
+# smallest size that satisfies both (3 leaves only 1 row in the hold-out).
+MIN_SPLITTABLE = 4
 BALANCE_COLUMN = "region"
 
 SIG_COLUMNS = ["deletions", "insertions", "substitutions", "aaSubstitutions"]
@@ -174,14 +177,18 @@ def cap_per_clade(part, cap, rng):
     return part.iloc[np.sort(np.concatenate(keep))] if keep else part
 
 
-def split_stages(metadata, fasta, out_dir, max_per_clade=None):
+def split_stages(metadata, fasta, out_dir, max_per_clade=None, max_val_test=None):
     """Write {phase}_{split}.csv.zst manifests and a filtered FASTA; return [(phase, split), ...] in order.
 
     max_per_clade additionally caps every split per clade (small runs only).
+    max_val_test additionally caps every val/test split per clade (small runs only).
     """
-    if max_per_clade is not None and max_per_clade < MIN_PER_CLADE:
-        raise ValueError(f"max_per_clade must be >= {MIN_PER_CLADE} (ADASYN minimum)")
     train_cap = TRAIN_CAP if max_per_clade is None else min(TRAIN_CAP, max_per_clade)
+
+    if max_val_test is None:
+        val_test_cap = train_cap
+
+    val_test_cap = VAL_TEST_CAP if max_val_test is None else min(VAL_TEST_CAP, max_val_test)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     fasta_out = out_dir / "sequences.fasta.zst"
@@ -212,26 +219,36 @@ def split_stages(metadata, fasta, out_dir, max_per_clade=None):
         )
     phase_order = sorted(df["phase"].unique(), key=int)
 
-    # Stage-clades that can never meet the ADASYN minimum are dropped first.
+    # Clades too small for a stratified 3-way split would crash train_test_split.
     size = df.groupby(["phase", "Nextstrain_clade"], observed=True)["strain"].transform("size")
-    n_small_pairs = df[size < MIN_PER_CLADE].groupby(["phase", "Nextstrain_clade"], observed=True).ngroups
-    df = df[size >= MIN_PER_CLADE]
-    print(f"  dropped {n_small_pairs:,} stage-clades below {MIN_PER_CLADE} real sequences")
+    n_tiny = df[size < MIN_SPLITTABLE].groupby(["phase", "Nextstrain_clade"], observed=True).ngroups
+    df = df[size >= MIN_SPLITTABLE]
+    print(f"  dropped {n_tiny:,} phase-clades with < {MIN_SPLITTABLE} sequences (cannot be split 3-way)")
 
     df = df.reset_index(drop=True)
     rng = np.random.default_rng(SEED)
     summary_rows = []
     manifest_strains = set()
     keys = []
+    n_undersized = 0
     for phase in phase_order:
         sub = df.loc[df["phase"] == phase].reset_index(drop=True)
-        labels = sub["Nextstrain_clade"].to_numpy()
-        train_pos, hold_pos = train_test_split(
-            np.arange(len(sub)),
-            test_size=VAL_FRAC + TEST_FRAC,
-            stratify=labels,
-            random_state=SEED,
-        )
+
+        # Attempt a stratified 15/15 split, but if any clade has < 2 hold-out rows, drop it and retry.
+        while True:
+            labels = sub["Nextstrain_clade"].to_numpy()
+            train_pos, hold_pos = train_test_split(
+                np.arange(len(sub)),
+                test_size=VAL_FRAC + TEST_FRAC,
+                stratify=labels,
+                random_state=SEED,
+            )
+            hold_counts = pd.Series(labels[hold_pos]).value_counts()
+            small = hold_counts[hold_counts < 2].index
+            if len(small) == 0:
+                break
+            n_undersized += len(small)
+            sub = sub[~sub["Nextstrain_clade"].isin(small)].reset_index(drop=True)
         val_pos, test_pos = train_test_split(
             hold_pos,
             test_size=TEST_FRAC / (VAL_FRAC + TEST_FRAC),
@@ -239,22 +256,11 @@ def split_stages(metadata, fasta, out_dir, max_per_clade=None):
             random_state=SEED,
         )
 
-        # Stratification may still leave a train clade below the ADASYN minimum (e.g. 7 -> 5/1/1).
-        vc = pd.Series(labels[train_pos]).value_counts()
-        small_clades = vc[vc < MIN_PER_CLADE].index
-        if len(small_clades):
-            train_pos = train_pos[~np.isin(labels[train_pos], small_clades)]
-            val_pos = val_pos[~np.isin(labels[val_pos], small_clades)]
-            test_pos = test_pos[~np.isin(labels[test_pos], small_clades)]
-
         parts = {
             "train": cap_per_clade(sub.iloc[np.sort(train_pos)], train_cap, rng),
-            "val": sub.iloc[np.sort(val_pos)],
-            "test": sub.iloc[np.sort(test_pos)],
+            "val": cap_per_clade(sub.iloc[np.sort(val_pos)], val_test_cap, rng),
+            "test": cap_per_clade(sub.iloc[np.sort(test_pos)], val_test_cap, rng),
         }
-        if max_per_clade is not None:
-            parts["val"] = cap_per_clade(parts["val"], max_per_clade, rng)
-            parts["test"] = cap_per_clade(parts["test"], max_per_clade, rng)
 
         for split, part in parts.items():
             part = part.assign(split=split, phase=phase)[OUTPUT_COLUMNS]
@@ -265,6 +271,9 @@ def split_stages(metadata, fasta, out_dir, max_per_clade=None):
                 {"phase": phase, "split": split, "sequences": len(part), "clades": part["Nextstrain_clade"].nunique()}
             )
 
+    if n_undersized:
+        print(f"  dropped {n_undersized:,} phase-clades with < 2 hold-out rows during splitting")
+
     print(f"writing filtered fasta to {fasta_out} ...")
     n_written, n_missing = write_filtered_fasta(fasta, fasta_out, manifest_strains)
     if n_written != len(manifest_strains) or n_missing:
@@ -272,3 +281,4 @@ def split_stages(metadata, fasta, out_dir, max_per_clade=None):
 
     print(pd.DataFrame(summary_rows).to_string(index=False))
     return keys
+

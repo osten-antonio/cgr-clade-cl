@@ -34,11 +34,12 @@ def fetch(dataset, data_dir):
 
 def parse_args():
     parser = argparse.ArgumentParser(description="SARS-CoV-2 stages -> FCGR/PFCGR encodings -> frozen scaling")
-    parser.add_argument("--dataset", choices=DATASETS, default="open100k", help="Nextstrain open snapshot to download")
+    parser.add_argument("--dataset", choices=DATASETS, default="open", help="Nextstrain open snapshot to download")
     parser.add_argument("--metadata", type=Path, help="custom metadata TSV (overrides --dataset)")
     parser.add_argument("--fasta", type=Path, help="custom FASTA (overrides --dataset)")
     parser.add_argument("--data-dir", type=Path, default=Path("data"))
     parser.add_argument("--max-per-clade", type=int, help="cap every phase/clade/split, for small algorithm runs")
+    parser.add_argument("--max-val-test", type=int, help="cap every phase/clade/val+test split, for small algorithm runs")
     parser.add_argument("--steps", nargs="+", choices=STEPS, default=list(STEPS))
     parser.add_argument("--plots", action="store_true", help="overview + per-genome PNGs (small runs only)")
     parser.add_argument("--plots-dir", type=Path, default=Path("docs/images/encodings"))
@@ -56,7 +57,7 @@ def main():
             raise SystemExit("--metadata and --fasta must be given together")
         metadata, fasta = (args.metadata, args.fasta) if args.metadata else fetch(args.dataset, args.data_dir)
         print("[1/3] split into yearly phases")
-        keys = split_stages(metadata, fasta, stage_dir, args.max_per_clade)
+        keys = split_stages(metadata, fasta, stage_dir, args.max_per_clade, args.max_val_test)
     else:
         keys = discover_keys(stage_dir)
     if not keys:
