@@ -6,9 +6,6 @@ import torchvision
 
 from torchvision.models.vision_transformer import VisionTransformer
 
-
-# TODO(§4.4): proposal specifies DeiT-S; confirm the DeiT training recipe and whether patch_size=16
-#  (only 4x4 = 16 tokens at 64x64) is intended, e.g. compare patch_size=8 (64 tokens).
 class ViTS(VisionTransformer):
     def __init__(self, num_classes=10, positional=False, image_size=64, patch_size=16):
         super().__init__(
@@ -27,7 +24,7 @@ class ViTS(VisionTransformer):
         )
 
 if __name__ == "__main__":
-    from demo_data import demo_batch
+    from ..data.demo_data import demo_batch
 
     fcgr, pfcgr = demo_batch()
 

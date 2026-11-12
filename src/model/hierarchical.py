@@ -26,7 +26,7 @@ class SwinT(nn.Module):
         return self.model(x)
 
 if __name__ == "__main__":
-    from demo_data import demo_batch
+    from ..data.demo_data import demo_batch
 
     fcgr, pfcgr = demo_batch()
 
