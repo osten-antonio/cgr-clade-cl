@@ -71,11 +71,8 @@ def main():
         print("[3/3] scale with statistics frozen on the first phase's train split")
         scale_stages(stage_dir, raw_dir, scaled_dir, keys)
 
-    # TODO(§4.2): ADASYN per phase on the scaled train arrays only: lift clades with < 1,000 real
-    #  images to 1,000, keep val/test real, and write a tag marking every synthetic row.
-
     # TODO(§4.5): randomised hyperparameter search per architecture x encoding on a stratified subset
-    #  of the first phase's train/val (lr, weight decay, batch size, schedule, ADASYN n_neighbours),
+    #  of the first phase's train/val (lr, weight decay, batch size, schedule),
     #  equal trial budget, macro-F1 criterion, stratified 5-fold CV (§4.1), then freeze the settings.
 
     # TODO(§4.4/§4.6): joint upper bound and per-phase fine-tuning lower bound for the 5 models in
