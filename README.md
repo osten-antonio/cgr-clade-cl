@@ -4,12 +4,13 @@
 
 | # | Step | Code | Output |
 |---|---|---|---|
-| 1 | Split into yearly phases (QC, dedup, 70/15/15, 5,000/clade train cap, 1,000/clade val+test cap) | `src/splitting.py` | `data/stages/{phase}_{split}.csv.zst`, `data/stages/sequences.fasta.zst` |
+| 1 | Split into yearly phases (QC, dedup, near-duplicate clustering, 70/15/15 by cluster, 5,000/clade train cap, 1,000/clade val+test cap) | `src/splitting.py` | `data/stages/{phase}_{split}.csv.zst`, `data/stages/sequences.fasta.zst` |
 | 2 | Encode FCGR (1 channel) and PFCGR (5 channels), k=6, 64×64 | `src/encode.py`, `src/encoding.py` | `data/encoded/raw/{phase}_{split}_{fcgr,pfcgr}.npy` |
 | 3 | Scale: counts ÷ valid k-mers, positions ÷ genome length, standardise with first-phase train statistics | `src/scaling.py` | `data/encoded/scaled/{phase}_{split}_{fcgr,pfcgr}.npy`, `{fcgr,pfcgr}_scaler.json` |
-| 4 | Hyperparameter search on phase 1 | TODO | |
-| 5 | Joint, fine-tuning and continual (replay) runs | `src/model/` (architectures), TODO | |
-| 6 | Evaluation and statistics | TODO | |
+| 4 | CB-loss beta grid search per encoding on the 2020 stage, toy CNN | `src/tuning/` | `data/tuning/cb_tune.json` |
+| 5 | Hyperparameter search on phase 1 | TODO | |
+| 6 | Joint, fine-tuning and continual (replay) runs | `src/model/` (architectures), TODO | |
+| 7 | Evaluation and statistics | TODO | |
 
 Optional: `--plots` writes clade-mean overviews and per-genome 64×64 PNGs to `docs/images/encodings/{phase}_{split}/`.
 
@@ -20,8 +21,9 @@ uv sync
 uv run python main.py --max-per-clade 20 --plots   # small run on the Nextstrain open 100k subset
 uv run python main.py --dataset open               # full Nextstrain open snapshot (~2.2 GB download)
 uv run python main.py --metadata m.tsv.zst --fasta s.fasta.zst   # any Nextstrain-format dataset
-uv run python main.py --val-test-cap 0             # disable the 1,000/clade val+test cap
+uv run python main.py --max-val-test 0             # disable the 1,000/clade val+test cap
 uv run python main.py --steps encode scale         # rerun later steps on existing manifests
+uv run python main.py --steps cb                   # CB-loss grid search with defaults (override via src/tuning/cb_tune.py)
 uv run pytest
 ```
 
@@ -43,11 +45,13 @@ Downloads are cached in `data/{dataset}/`. `data/` and `docs/` contents are not 
 
 ```
 main.py            pipeline entry point
-src/splitting.py   phases, splits, caps
+src/splitting.py   phases, splits, caps, near-duplicate clustering
 src/encoding.py    FCGR / PFCGR encoders
 src/encode.py      stage-wide encoding, array paths
 src/scaling.py     relative units + frozen standardisation
 src/visualize.py   overview and per-genome images
+src/data/          memmap-backed stage/joint datasets for training and tuning
 src/model/         ResNet-50, ConvNeXt-T, CoAtNet-0, ViT-S, Swin-T
-tests/             encoder and scaling tests
+src/tuning/        toy CNN + CB-loss beta grid search on the 2020 stage
+tests/             encoder, scaling and splitting tests
 ```

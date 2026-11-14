@@ -10,11 +10,12 @@ from scaling import scale_stages  # noqa: E402
 from splitting import split_stages  # noqa: E402
 from visualize import plot_stages  # noqa: E402
 
+
 DATASETS = {
     "open100k": ("https://data.nextstrain.org/files/ncov/open/100k", "metadata.tsv.xz", "sequences.fasta.xz"),
     "open": ("https://data.nextstrain.org/files/ncov/open", "metadata.tsv.zst", "sequences.fasta.zst"),
 }
-STEPS = ("split", "encode", "scale")
+STEPS = ("split", "encode", "scale", "cb")
 
 
 def fetch(dataset, data_dir):
@@ -56,7 +57,7 @@ def main():
         if (args.metadata is None) != (args.fasta is None):
             raise SystemExit("--metadata and --fasta must be given together")
         metadata, fasta = (args.metadata, args.fasta) if args.metadata else fetch(args.dataset, args.data_dir)
-        print("[1/3] split into yearly phases")
+        print("[1/4] split into yearly phases")
         keys = split_stages(metadata, fasta, stage_dir, args.max_per_clade, args.max_val_test)
     else:
         keys = discover_keys(stage_dir)
@@ -64,12 +65,18 @@ def main():
         raise SystemExit(f"no manifests in {stage_dir}; run the split step first")
 
     if "encode" in args.steps:
-        print("[2/3] encode FCGR + PFCGR")
+        print("[2/4] encode FCGR + PFCGR")
         encode_stages(stage_dir, keys, raw_dir)
 
     if "scale" in args.steps:
-        print("[3/3] scale with statistics frozen on the first phase's train split")
+        print("[3/4] scale with statistics frozen on the first phase's train split")
         scale_stages(stage_dir, raw_dir, scaled_dir, keys)
+
+    if "cb" in args.steps:
+        print("[4/4] grid-search CB-loss beta on the 2020 stage")
+        from tuning import run
+
+        run(data_dir=args.data_dir)
 
     # TODO(§4.5): randomised hyperparameter search per architecture x encoding on a stratified subset
     #  of the first phase's train/val (lr, weight decay, batch size, schedule),

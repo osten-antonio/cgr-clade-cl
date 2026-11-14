@@ -14,6 +14,9 @@ from torch.utils.data import DataLoader, Dataset
 
 SPLITS = ("train", "val", "test")
 ENCODINGS = {"fcgr": 1, "pfcgr": 5}
+MIN_PER_CLADE = 15  # minimum train sequences for a clade to be trainable in a stage:
+# keeps all 61 clades in the global label space (every clade exceeds this in some
+# phase) while excluding clades whose per-clade metrics would be dominated by noise
 
 
 def scaled_dir(data_dir):
@@ -58,17 +61,38 @@ class ScaledStage:
         return cls(phase, split, encoding, array, clades)
 
 
-def label_index(data_dir, phase_list):
-    """Sorted clade -> row index over the given phases' train manifests (global label space)."""
+def label_index(data_dir, phase_list, min_per_clade=MIN_PER_CLADE):
+    """Sorted clade -> row index over the given phases' train manifests (global label space).
+
+    A clade is only kept if it has at least MIN_PER_CLADE training sequences in
+    some phase (the stage it can actually be trained on); loading then drops its
+    rows from every split. `min_per_clade=None` disables the rule.
+    """
     clades = set()
     for phase in phase_list:
-        clades.update(load_manifest(data_dir, phase, "train")["Nextstrain_clade"].unique())
+        counts = load_manifest(data_dir, phase, "train")["Nextstrain_clade"].value_counts()
+        if min_per_clade is not None:
+            counts = counts[counts >= min_per_clade]
+        clades.update(counts.index)
     return {clade: i for i, clade in enumerate(sorted(clades))}
+
+
+def cb_weights(counts, beta):
+    """Class-balanced weights (1 - beta) / (1 - beta**n_c), mean-normalised (Cui et al., 2019).
+
+    beta = 0 degenerates to unweighted cross-entropy. Feed the result to
+    nn.CrossEntropyLoss(weight=...); `counts` should be class_counts() of the
+    training set the loss will see.
+    """
+    n = np.asarray(counts, dtype=np.float64)
+    effective = (1 - beta**n) / (1 - beta)
+    weights = (1 - beta) / effective
+    return weights / weights.mean()
 
 
 def stratified_rows(labels, frac=1.0, per_clade=None, seed=0, min_per_clade=2):
     """Indices into `labels` keeping frac of every clade (preserves imbalance) or at most
-    `per_clade` (class cap, e.g. after ADASYN); clades below `min_per_clade` keep everything."""
+    `per_clade` (class cap); clades below `min_per_clade` keep everything."""
     labels = np.asarray(labels)
     rng = np.random.default_rng(seed)
     keep = []
