@@ -5,7 +5,7 @@
 | # | Step | Code | Output |
 |---|---|---|---|
 | 1 | Split into yearly phases (QC, dedup, near-duplicate clustering, 70/15/15 by cluster, 5,000/clade train cap, 1,000/clade val+test cap) | `src/splitting.py` | `data/stages/{phase}_{split}.csv.zst`, `data/stages/sequences.fasta.zst` |
-| 2 | Encode FCGR (1 channel) and PFCGR (5 channels), k=6, 64×64 | `src/encode.py`, `src/encoding.py` | `data/encoded/raw/{phase}_{split}_{fcgr,pfcgr}.npy` |
+| 2 | Encode FCGR (1 channel) and PFCGR (5 channels), k=6, 64×64 | `src/encode.py`, `src/data/encoding.py` | `data/encoded/raw/{phase}_{split}_{fcgr,pfcgr}.npy` |
 | 3 | Scale: counts ÷ valid k-mers, positions ÷ genome length, standardise with first-phase train statistics | `src/scaling.py` | `data/encoded/scaled/{phase}_{split}_{fcgr,pfcgr}.npy`, `{fcgr,pfcgr}_scaler.json` |
 | 4 | CB-loss beta grid search per encoding on the 2020 stage, toy CNN | `src/tuning/` | `data/tuning/cb_tune.json` |
 | 5 | Hyperparameter search on phase 1 | TODO | |
@@ -46,7 +46,7 @@ Downloads are cached in `data/{dataset}/`. `data/` and `docs/` contents are not 
 ```
 main.py            pipeline entry point
 src/splitting.py   phases, splits, caps, near-duplicate clustering
-src/encoding.py    FCGR / PFCGR encoders
+src/data/encoding.py FCGR / PFCGR encoders
 src/encode.py      stage-wide encoding, array paths
 src/scaling.py     relative units + frozen standardisation
 src/visualize.py   overview and per-genome images

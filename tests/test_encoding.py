@@ -9,7 +9,7 @@ from scipy import stats
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from encoding import kmer_windows, pfcgr, pixel_index, positional_moments  # noqa: E402
+from data import kmer_windows, pfcgr, pixel_index, positional_moments  # noqa: E402
 
 STAGE_FASTA = Path(__file__).resolve().parents[1] / "data" / "stages" / "sequences.fasta.zst"
 

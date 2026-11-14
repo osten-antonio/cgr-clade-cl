@@ -10,7 +10,7 @@ import zstandard as zstd
 from Bio import SeqIO
 from sklearn.model_selection import train_test_split
 
-from encoding import K, kmer_windows
+from data import K, kmer_windows
 
 SEED = 5
 MIN_YEAR = 2020
@@ -261,7 +261,7 @@ def cluster_sketches(rows, sketch_path, threshold=NEAR_DUP_COSINE):
         # order (pointer jumping resolves short duplicate chains to a root).
         new_local = torch.nonzero(is_new, as_tuple=False).flatten()
         roots = new_local
-        
+
         # If there are multiple new rows, find the best match among themselves and
         # point each row to its best earlier sibling (or itself if none). Then
         # chase the pointers until fixed point to collapse short chains to a root.

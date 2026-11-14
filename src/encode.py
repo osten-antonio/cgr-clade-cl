@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 from Bio import SeqIO
 
-from encoding import CHANNELS, K, fcgr, pfcgr
+from data import CHANNELS, K, fcgr, pfcgr
 from splitting import open_fasta_text
 
 ENCODINGS = {"fcgr": 1, "pfcgr": len(CHANNELS)}

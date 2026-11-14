@@ -8,7 +8,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 
 from encode import load_arrays, load_manifest  # noqa: E402
-from encoding import CHANNELS  # noqa: E402
+from data import CHANNELS  # noqa: E402
 
 CMAP = "YlOrRd"
 PANELS = ("FCGR", *(f"PFCGR {c}" for c in CHANNELS))
