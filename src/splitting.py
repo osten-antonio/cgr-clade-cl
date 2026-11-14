@@ -5,9 +5,12 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import torch
 import zstandard as zstd
 from Bio import SeqIO
 from sklearn.model_selection import train_test_split
+
+from encoding import K, kmer_windows
 
 SEED = 5
 MIN_YEAR = 2020
@@ -23,6 +26,17 @@ MERGE_THRESHOLD_FRAC = 0.05
 # smallest size that satisfies both (3 leaves only 1 row in the hold-out).
 MIN_SPLITTABLE = 4
 BALANCE_COLUMN = "region"
+
+# Near-duplicate dedup. Whole-genome k-mer count vectors are compared by
+# cosine; for a SARS-CoV-2 genome at k=6 the squared norm is ~3e5, so one SNP
+# shifts cosine by ~2e-5. 0.9999 therefore marks genomes within ~5
+# substitutions (amplicon/sequencing duplicates and trivial variants) while
+# real lineage diversity stays above the threshold.
+NEAR_DUP_COSINE = 0.9999
+CLUSTER_BATCH = 8192
+REPS_CHUNK = 32768
+CPU_CLUSTER_LIMIT = 100_000
+SKETCH_DTYPE = np.uint16
 
 SIG_COLUMNS = ["deletions", "insertions", "substitutions", "aaSubstitutions"]
 METADATA_COLUMNS = [
@@ -77,17 +91,23 @@ def open_fasta_text(path):
     return Path(path).open("r", encoding="utf-8", errors="ignore")
 
 
-def scan_fasta(path, strains):
-    """First FASTA pass: per-strain (seq_length, n_ambiguous) stats.
+def scan_fasta(path, strains, sketch_path):
+    """First FASTA pass: per-strain (seq_length, n_ambiguous) stats + sketches.
 
     n_ambiguous counts bases outside ACGTU (N included); the encoder later
     derives exact valid k-mer counts from it. Only the first occurrence of
-    each strain is used.
+    each strain is used. An exact uint16 k-mer count vector per strain is
+    written to a .npy memmap, row-aligned with the `strains` argument and
+    exposed as the integer `sketch_row` column (the near-duplicate dedup
+    reads it instead of re-parsing the FASTA).
     """
     idx = {s: i for i, s in enumerate(strains)}
     seq_length = np.full(len(idx), -1, dtype=np.int64)
     n_ambiguous = np.full(len(idx), -1, dtype=np.int64)
     seen = np.zeros(len(idx), dtype=bool)
+    sketches = np.lib.format.open_memmap(
+        sketch_path, mode="w+", dtype=SKETCH_DTYPE, shape=(len(idx), 4**K)
+    )
 
     with open_fasta_text(path) as src:
         for record in SeqIO.parse(src, "fasta"):
@@ -95,15 +115,19 @@ def scan_fasta(path, strains):
             if i is None or seen[i]:
                 continue
             seen[i] = True
-            body = str(record.seq).upper().encode("ascii", "replace")
+            seq_text = str(record.seq).upper()
+            body = seq_text.encode("ascii", "replace")
             seq_length[i] = len(body)
             n_ambiguous[i] = len(body.translate(None, delete=DEL_CHARS))
+            codes, _ = kmer_windows(seq_text, K)
+            sketches[i] = np.bincount(codes, minlength=4**K)
 
     return pd.DataFrame(
         {
             "strain": np.asarray(strains, dtype=object)[seen],
             "seq_length": seq_length[seen],
             "n_ambiguous": n_ambiguous[seen],
+            "sketch_row": np.flatnonzero(seen),
         }
     )
 
@@ -162,7 +186,9 @@ def balanced_subsample(positions, strata, cap, rng):
         if surplus:
             rng.shuffle(surplus)
             picked.extend(surplus[: cap - len(picked)])
-    return np.sort(np.asarray(picked, dtype=np.int64))
+    # ceil-share donation can overshoot by up to #regions - 1 rows (e.g.
+    # 334 x 3 regions vs a cap of 1000); trim the tail of the last regions.
+    return np.sort(np.asarray(picked[:cap], dtype=np.int64))
 
 
 def cap_per_clade(part, cap, rng):
@@ -177,30 +203,131 @@ def cap_per_clade(part, cap, rng):
     return part.iloc[np.sort(np.concatenate(keep))] if keep else part
 
 
+def cluster_sketches(rows, sketch_path, threshold=NEAR_DUP_COSINE):
+    """Greedy star-clustering of k-mer count sketches into near-duplicate groups.
+
+    Sketches are L2-normalised count vectors; a genome joins the cluster of
+    the most similar representative seen so far (cosine >= threshold) or
+    becomes a new representative. Rows are visited in manifest order, so
+    clusters are deterministic. 
+    
+    Returns (cluster, n_rep) where cluster[i] is the cluster id of rows[i]
+    """
+    sketches = np.load(sketch_path, mmap_mode="r")
+    n = len(rows)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cpu" and n > CPU_CLUSTER_LIMIT:
+        raise SystemExit(
+            f"near-duplicate clustering of {n:,} sketches needs a GPU "
+            f"(more than {CPU_CLUSTER_LIMIT:,} rows is impractical on CPU)"
+        )
+    reps_parts: list = []  # fp16 rep chunks on CPU, appended per batch
+    rep_bases: list = []  # global rep id of the first row of each part
+    cluster = np.empty(n, dtype=np.int64)
+    n_rep = 0
+
+    # One batch at a time: compare the batch to every rep found so far,
+    # assign matches to that rep's cluster, promote unmatched rows to reps.
+    for start in range(0, n, CLUSTER_BATCH):
+        # Batch of query sketches, normalised to unit length for cosine similarity.
+        X = np.asarray(sketches[rows[start : start + CLUSTER_BATCH]], dtype=np.float32)
+        # L2-normalise to unit length for cosine similarity
+        X /= np.maximum(np.linalg.norm(X, axis=1, keepdims=True), 1e-12)
+        # Batch to GPU
+        q = torch.from_numpy(X).to(device)
+        if n_rep:
+            # Which exmplar is its best match? arg[i] = global rep id of the best match for q[i].
+            arg = torch.zeros(len(q), dtype=torch.long, device=device)
+            # Per-genome best cosine similarity to any rep so far; if below threshold it is a new rep.
+            best = torch.full((len(q),), -1.0, device=device)
+
+            for pi, base in enumerate(rep_bases): # loop over the rep parts, each of which is a chunk of the reps found so far
+                part = reps_parts[pi]
+                for c0 in range(0, part.shape[0], REPS_CHUNK): # slice into GPU-sized chunks to avoid OOM
+                    chunk = part[c0 : c0 + REPS_CHUNK].to(device).float() # CPU half -> GPU float32
+                    chunk /= chunk.norm(dim=1, keepdim=True).clamp_min(1e-12) # Renormalize
+                    sims = q @ chunk.T  # unit rows: dot = cosine
+                    b, a = sims.max(dim=1) # best cosine per genome and best chunk row
+                    better = b > best
+                    best = torch.where(better, b, best)
+                    arg = torch.where(better, a + base + c0, arg)  # global rep id
+            is_new = best < threshold
+        else:
+            best = None
+            is_new = torch.ones(len(q), dtype=torch.bool, device=device)
+
+        # Rows inside the same batch never see each other's global reps, so
+        # near-duplicates within a batch are grouped among themselves in visit
+        # order (pointer jumping resolves short duplicate chains to a root).
+        new_local = torch.nonzero(is_new, as_tuple=False).flatten()
+        roots = new_local
+        
+        # If there are multiple new rows, find the best match among themselves and
+        # point each row to its best earlier sibling (or itself if none). Then
+        # chase the pointers until fixed point to collapse short chains to a root.
+        if len(new_local) > 1:
+            S = q[new_local] @ q[new_local].T
+            best_intra, arg_intra = torch.tril(S, diagonal=-1).max(dim=1)
+            matched = best_intra >= threshold
+            # Point each row to its best match among the rows that came before it.
+            ptr = torch.where(matched, arg_intra, torch.arange(len(new_local), device=device))
+            # every row points at its best earlier sibling; chase the pointers
+            # until fixed point so i->j->k collapses onto the root k
+            for _ in range(64):
+                jumped = ptr[ptr]
+                if bool((jumped == ptr).all()):
+                    break
+                ptr = jumped
+            roots = new_local[torch.unique(ptr)]
+
+        # Assign cluster ids: new roots get new ids, other rows point to their root's id, and old reps keep their existing ids.
+        ids = torch.empty(len(q), dtype=torch.long, device=device)
+        ids[new_local] = n_rep + ptr if len(new_local) > 1 else n_rep
+        if best is not None:
+            ids[~is_new] = arg[~is_new]
+        cluster[start : start + len(q)] = ids.cpu().numpy()
+        # only group roots are promoted; members reuse the root's id
+        if len(roots):
+            reps_parts.append(q[roots].half().cpu())
+            rep_bases.append(n_rep)
+            n_rep += len(roots)
+    # intra-batch roots leave gaps in the id space; relabel densely
+    _, cluster = np.unique(cluster, return_inverse=True)
+    return cluster, n_rep
+
+
 def split_stages(metadata, fasta, out_dir, max_per_clade=None, max_val_test=None):
     """Write {phase}_{split}.csv.zst manifests and a filtered FASTA; return [(phase, split), ...] in order.
+
+    Near-duplicate genomes (k-mer cosine >= NEAR_DUP_COSINE, i.e. within a few
+    substitutions) are removed per phase before splitting: one representative
+    per greedy cluster survives, and the representatives are pairwise below
+    the threshold by construction, so no val/test genome can have a
+    near-identical twin anywhere in the split. 
+    
+    The survivors then go through the ordinary stratified 70/15/15 split with 
+    caps and the tiny-holdout guard; under the per-clade caps the removed redundancy 
+    was never used.
 
     max_per_clade additionally caps every split per clade (small runs only).
     max_val_test additionally caps every val/test split per clade (small runs only).
     """
     train_cap = TRAIN_CAP if max_per_clade is None else min(TRAIN_CAP, max_per_clade)
-
-    if max_val_test is None:
-        val_test_cap = train_cap
-
     val_test_cap = VAL_TEST_CAP if max_val_test is None else min(VAL_TEST_CAP, max_val_test)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     fasta_out = out_dir / "sequences.fasta.zst"
+    sketch_path = out_dir / "dedup_sketches.npy"
 
     print("loading metadata ...")
     df = load_metadata(metadata)
     print(f"  {len(df):,} rows after QC + dedup")
 
-    print("scanning fasta")
-    stats = scan_fasta(fasta, df["strain"].tolist())
+    print("scanning fasta (stats + k-mer sketches) ...")
+    stats = scan_fasta(fasta, df["strain"].tolist(), sketch_path)
     df = df.merge(stats, on="strain", how="inner")
     df = df[df["seq_length"] >= MIN_GENOME_LENGTH]
+    df["sketch_row"] = df["sketch_row"].astype(np.int64)
     print(f"  {len(df):,} rows matched to full-length genomes (>= {MIN_GENOME_LENGTH:,} bp)")
 
     df = df[df["date"].str.fullmatch(DATE_PATTERN, na=False)]
@@ -219,7 +346,7 @@ def split_stages(metadata, fasta, out_dir, max_per_clade=None, max_val_test=None
         )
     phase_order = sorted(df["phase"].unique(), key=int)
 
-    # Clades too small for a stratified 3-way split would crash train_test_split.
+    # Clades too small for a 3-way split are dropped before clustering.
     size = df.groupby(["phase", "Nextstrain_clade"], observed=True)["strain"].transform("size")
     n_tiny = df[size < MIN_SPLITTABLE].groupby(["phase", "Nextstrain_clade"], observed=True).ngroups
     df = df[size >= MIN_SPLITTABLE]
@@ -234,7 +361,17 @@ def split_stages(metadata, fasta, out_dir, max_per_clade=None, max_val_test=None
     for phase in phase_order:
         sub = df.loc[df["phase"] == phase].reset_index(drop=True)
 
-        # Attempt a stratified 15/15 split, but if any clade has < 2 hold-out rows, drop it and retry.
+        cluster, n_clusters = cluster_sketches(sub["sketch_row"].to_numpy(), sketch_path)
+        keep_idx = np.unique(cluster, return_index=True)[1]  # first row of each cluster
+        n_removed = len(sub) - len(keep_idx)
+        print(
+            f"  {phase}: {len(sub):,} genomes -> {n_clusters:,} distinct "
+            f"({n_removed:,} near-duplicates removed)"
+        )
+        sub = sub.iloc[keep_idx].reset_index(drop=True)
+
+        # Ordinary stratified 15/15 split; if any clade has < 2 hold-out rows,
+        # drop it and retry.
         while True:
             labels = sub["Nextstrain_clade"].to_numpy()
             train_pos, hold_pos = train_test_split(
@@ -273,6 +410,9 @@ def split_stages(metadata, fasta, out_dir, max_per_clade=None, max_val_test=None
 
     if n_undersized:
         print(f"  dropped {n_undersized:,} phase-clades with < 2 hold-out rows during splitting")
+
+    # The sketch cache (~8 KB/genome) is regenerable deterministically.
+    sketch_path.unlink(missing_ok=True)
 
     print(f"writing filtered fasta to {fasta_out} ...")
     n_written, n_missing = write_filtered_fasta(fasta, fasta_out, manifest_strains)
