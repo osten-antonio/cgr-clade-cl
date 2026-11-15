@@ -1,12 +1,10 @@
 """CB-loss parameter tuning on the 2020 stage only.
 
 Grid-searches the beta of the class-balanced loss (effective number of
-samples, Cui et al. 2019
+samples, Cui et al. 2019)
 
 Each grid point is replicated across several seeds; ranking uses the mean
-val macro-F1, so a chosen beta must beat the others beyond seed noise.
-Per-clade F1 (mean over seeds) is recorded per beta, so the report shows
-which clades carry any effect (e.g. extreme-tail clades vs the bulk).
+val macro-F1.
 
 Training is stabilised (cosine LR decay, gradient-norm clipping) and each
 run is scored by the mean val macro-F1 of the last LAST_K epochs, so the
@@ -14,9 +12,6 @@ ranking reflects the end state rather than noise spikes.
 
 Also serves as a sanity check for the data before further more expensive
 experiments are ran.
-
-Usage:
-    uv run python src/tuning/cb_tune.py
 """
 
 import json
@@ -37,11 +32,10 @@ from tuning.toy_model import ToyCNN
 PHASE = "2020"
 ENCODINGS = ("fcgr", "pfcgr")
 
-BETAS = (0.0, 0.9, 0.99, 0.999, 0.9999)  # 0 = unweighted cross-entropy baseline
-SEEDS = (SEED, SEED + 1, SEED + 2)  # replication across seeds gives mean +/- std per grid point
+BETAS = (0.0, 0.9, 0.99, 0.999, 0.9999)
+SEEDS = (SEED, SEED + 1, SEED + 2)
 EPOCHS = 15
-LAST_K = 3  # score = mean val macro-F1 of the last K epochs: after LR decay the
-# end state is what would be deployed, and max-over-epochs rewards lucky noise spikes
+LAST_K = 3 
 
 BATCH_SIZE = 256
 LR = 3e-4

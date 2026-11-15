@@ -15,7 +15,7 @@ DATASETS = {
     "open100k": ("https://data.nextstrain.org/files/ncov/open/100k", "metadata.tsv.xz", "sequences.fasta.xz"),
     "open": ("https://data.nextstrain.org/files/ncov/open", "metadata.tsv.zst", "sequences.fasta.zst"),
 }
-STEPS = ("split", "encode", "scale", "cb")
+STEPS = ("split", "encode", "scale", "cb", "hpo")
 
 
 def fetch(dataset, data_dir):
@@ -42,6 +42,13 @@ def parse_args():
     parser.add_argument("--max-per-clade", type=int, help="cap every phase/clade/split, for small algorithm runs")
     parser.add_argument("--max-val-test", type=int, help="cap every phase/clade/val+test split, for small algorithm runs")
     parser.add_argument("--steps", nargs="+", choices=STEPS, default=list(STEPS))
+    parser.add_argument("--models", nargs="+", choices=("resnet50", "coatnet0", "swint", "vits", "convnextt"), help="architectures for the hpo step (default: all)")
+    parser.add_argument("--trials", type=int, default=30, help="trials per (model, encoding) pair for the hpo step")
+    parser.add_argument(
+        "--storage-url",
+        help="shared Optuna storage for the hpo step: a Neon Postgres URL (postgresql://...), "
+        "or sqlite:///... (default: meta/hpo/hpo.db)",
+    )
     parser.add_argument("--plots", action="store_true", help="overview + per-genome PNGs (small runs only)")
     parser.add_argument("--plots-dir", type=Path, default=Path("docs/images/encodings"))
     return parser.parse_args()
@@ -78,9 +85,11 @@ def main():
 
         run(data_dir=args.data_dir)
 
-    # TODO(§4.5): randomised hyperparameter search per architecture x encoding on a stratified subset
-    #  of the first phase's train/val (lr, weight decay, batch size, schedule),
-    #  equal trial budget, macro-F1 criterion, stratified 5-fold CV (§4.1), then freeze the settings.
+    if "hpo" in args.steps:
+        print("[5/5] Bayesian hyperparameter optimisation (Optuna) per architecture x encoding")
+        from tuning import run_hpo
+
+        run_hpo(data_dir=args.data_dir, models=args.models, trials=args.trials, storage_url=args.storage_url)
 
     # TODO(§4.4/§4.6): joint upper bound and per-phase fine-tuning lower bound for the 5 models in
     #  src/model/, then the continual runs: carry weights across phases, extend the output layer for
