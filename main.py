@@ -49,6 +49,11 @@ def parse_args():
         help="shared Optuna storage for the hpo step: a Neon Postgres URL (postgresql://...), "
         "or sqlite:///... (default: meta/hpo/hpo.db)",
     )
+    parser.add_argument(
+        "--hf-repo",
+        help="HF model repo for mid-trial weight checkpoints (auth via HF_TOKEN, "
+        "also via HF_REPO_ID; default: disabled)",
+    )
     parser.add_argument("--plots", action="store_true", help="overview + per-genome PNGs (small runs only)")
     parser.add_argument("--plots-dir", type=Path, default=Path("docs/images/encodings"))
     return parser.parse_args()
@@ -89,7 +94,10 @@ def main():
         print("[5/5] Bayesian hyperparameter optimisation (Optuna) per architecture x encoding")
         from tuning import run_hpo
 
-        run_hpo(data_dir=args.data_dir, models=args.models, trials=args.trials, storage_url=args.storage_url)
+        run_hpo(
+            data_dir=args.data_dir, models=args.models, trials=args.trials,
+            storage_url=args.storage_url, hf_repo=args.hf_repo,
+        )
 
     # TODO(§4.4/§4.6): joint upper bound and per-phase fine-tuning lower bound for the 5 models in
     #  src/model/, then the continual runs: carry weights across phases, extend the output layer for

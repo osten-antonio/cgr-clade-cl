@@ -9,6 +9,7 @@ authors = [
 requires-python = ">=3.11"
 dependencies = [
     "biopython>=1.88",
+    "huggingface_hub>=2.4.0",
     "matplotlib>=3.11.2",
     "numpy>=2.4.6",
     "optuna>=5.0.0",

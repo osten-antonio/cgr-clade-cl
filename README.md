@@ -26,6 +26,7 @@ uv run python main.py --max-val-test 0             # disable the 1,000/clade val
 uv run python main.py --steps encode scale         # rerun later steps on existing manifests
 uv run python main.py --steps cb                   # CB-loss grid search with defaults (override via src/tuning/cb_tune.py)
 uv run python main.py --steps hpo --models vits    # Bayesian HPO (Optuna TPE) for one architecture, override via --trials/--models
+uv run python main.py --steps hpo --hf-repo <you>/fcgr-ckpt   # +HF_TOKEN: checkpoint weights to the Hub mid-trial
 uv run python src/monitor/dashboard.py             # dashboard over the local HPO studies (meta/hpo/hpo.db)
 uv run pytest
 ```
@@ -55,6 +56,7 @@ src/visualize.py   overview and per-genome images
 src/data/          memmap-backed stage/joint datasets for training and tuning
 src/model/         ResNet-50, ConvNeXt-T, CoAtNet-0, ViT-S, Swin-T
 src/tuning/        toy CNN, CB-loss beta grid search, Optuna Bayesian HPO on the 2020 stage
+src/hf_ckpt.py     epoch-level training checkpoints on the Hugging Face Hub (ephemeral notebooks)
 src/monitor/       HPO monitoring: dashboard over the shared Neon/local study storage
 tests/             encoder, scaling and splitting tests
 ```
