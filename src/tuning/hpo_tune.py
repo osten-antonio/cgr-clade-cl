@@ -356,6 +356,8 @@ def run(data_dir=Path("data"), models=None, encodings=None, trials=N_TRIALS, sto
             out_dir.mkdir(parents=True, exist_ok=True)
             path = out_dir / f"hpo_{model_name}.json"
             path.write_text(json.dumps(model_report, indent=2))
+            if hf_repo:
+                hf_ckpt.save_json(hf_repo, f"hpo_param/hpo_{model_name}.json", model_report)
         reports[model_name] = model_report
         print(f"wrote {path}", flush=True)
     for model_name, model_report in reports.items():

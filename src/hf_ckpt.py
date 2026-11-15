@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import tempfile
@@ -26,6 +27,19 @@ def ensure_repo(repo_id):
         print(f"  warning: could not ensure HF repo {repo_id}: {e}", flush=True)
 
 
+def _upload(tmp, path_in_repo, repo_id, attempts):
+    for attempt in range(1, attempts + 1):
+        try:
+            _api().upload_file(
+                path_or_fileobj=str(tmp), path_in_repo=path_in_repo, repo_id=repo_id, repo_type="model"
+            )
+            return True
+        except Exception as e:
+            print(f"  checkpoint upload {path_in_repo} failed (attempt {attempt}/{attempts}): {e}", flush=True)
+            time.sleep(2**attempt)
+    return False
+
+
 def save(repo_id, path_in_repo, obj, local_dir=None, attempts=3):
     """torch.save, mirror the file to local_dir, then upload; True on success.
 
@@ -48,16 +62,17 @@ def save(repo_id, path_in_repo, obj, local_dir=None, attempts=3):
                 ok = False
         if not repo_id:
             return ok
-        for attempt in range(1, attempts + 1):
-            try:
-                _api().upload_file(
-                    path_or_fileobj=str(tmp), path_in_repo=path_in_repo, repo_id=repo_id, repo_type="model"
-                )
-                return ok
-            except Exception as e:
-                print(f"  checkpoint upload {path_in_repo} failed (attempt {attempt}/{attempts}): {e}", flush=True)
-                time.sleep(2**attempt)
-    return False
+        return _upload(tmp, path_in_repo, repo_id, attempts) and ok
+
+
+def save_json(repo_id, path_in_repo, obj, attempts=3):
+    """Upload a JSON-serializable object (dict/list of primitives) to path_in_repo."""
+    if not repo_id:
+        return False
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d) / Path(path_in_repo).name
+        tmp.write_text(json.dumps(obj, indent=2))
+        return _upload(tmp, path_in_repo, repo_id, attempts)
 
 
 def load(repo_id, path_in_repo, local_dir=None):
