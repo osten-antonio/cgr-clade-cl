@@ -40,8 +40,9 @@ MODELS = {
 }
 
 N_TRIALS = 30
-EPOCHS = 15
-LAST_K = 3  # score = mean val macro-F1 of the last K epochs, as in cb_tune
+EPOCHS = 50
+# score = mean val macro-F1 of the last K epochs, prevents noise
+LAST_K = 3  
 SUBSET_FRAC = 1
 WORKERS = 4
 SEEDS = (SEED,) # one fixed seed per trial so trials differ only by their HPs
