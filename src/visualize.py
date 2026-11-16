@@ -1,5 +1,10 @@
+import os
 import re
 from pathlib import Path
+
+# Browser notebooks set this to inline, pls change it to Agg for file output
+# Or set it back to inline later if needed in notebook
+os.environ.pop("MPLBACKEND", None)  
 
 import matplotlib
 

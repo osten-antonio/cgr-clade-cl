@@ -17,7 +17,7 @@ import numpy as np
 import torch
 from optuna.pruners import MedianPruner
 from optuna.samplers import TPESampler
-from optuna.storages import RDBStorage, RetryFailedTrialCallback, fail_stale_trials
+from optuna.storages import RDBStorage, RetryHeartbeatStaleTrialCallback, fail_stale_trials
 from optuna.storages._rdb.models import TrialModel
 from optuna.storages._rdb.storage import _create_scoped_session
 from sqlalchemy import orm
@@ -42,7 +42,7 @@ MODELS = {
 N_TRIALS = 30
 EPOCHS = 15
 LAST_K = 3  # score = mean val macro-F1 of the last K epochs, as in cb_tune
-SUBSET_FRAC = 0.1
+SUBSET_FRAC = 1
 WORKERS = 4
 SEEDS = (SEED,) # one fixed seed per trial so trials differ only by their HPs
 
@@ -72,7 +72,7 @@ def build_storage(storage_url=None):
         storage_url_str(storage_url),
         heartbeat_interval=HEARTBEAT_INTERVAL,
         grace_period=GRACE_PERIOD,
-        failed_trial_callback=RetryFailedTrialCallback(max_retry=MAX_RETRY),
+        heartbeat_stale_trial_callback=RetryHeartbeatStaleTrialCallback(max_retry=MAX_RETRY),
     )
 
 
