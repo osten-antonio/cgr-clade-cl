@@ -41,11 +41,7 @@ def _upload(tmp, path_in_repo, repo_id, attempts):
 
 
 def save(repo_id, path_in_repo, obj, local_dir=None, attempts=3):
-    """torch.save, mirror the file to local_dir, then upload; True on success.
-
-    The local copy is written first so a crash mid-upload still leaves a
-    usable checkpoint on disk.
-    """
+    """torch.save, mirror the file to local_dir, then upload; True on success."""
     if not repo_id and not local_dir:
         return False
     ok = True
@@ -76,11 +72,7 @@ def save_json(repo_id, path_in_repo, obj, attempts=3):
 
 
 def load(repo_id, path_in_repo, local_dir=None):
-    """Checkpoint dict from local_dir if present, else the Hub; None when absent.
-
-    local_dir is checked first so a pre-downloaded checkpoint is used without
-    a network round-trip; a corrupt local file warns and falls back to the Hub.
-    """
+    """Load a checkpoint from local_dir or the Hub; None if missing."""
     if local_dir:
         f = Path(local_dir) / path_in_repo
         if f.exists():

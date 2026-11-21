@@ -5,6 +5,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 
+from config import HPO  # noqa: E402
 from encode import discover_keys, encode_stages  # noqa: E402
 from scaling import scale_stages  # noqa: E402
 from splitting import split_stages  # noqa: E402
@@ -43,7 +44,7 @@ def parse_args():
     parser.add_argument("--max-val-test", type=int, help="cap every phase/clade/val+test split, for small algorithm runs")
     parser.add_argument("--steps", nargs="+", choices=STEPS, default=list(STEPS))
     parser.add_argument("--models", nargs="+", choices=("resnet50", "coatnet0", "swint", "vits", "convnextt"), help="architectures for the hpo step (default: all)")
-    parser.add_argument("--trials", type=int, default=30, help="trials per (model, encoding) pair for the hpo step")
+    parser.add_argument("--trials", type=int, default=HPO.n_trials, help="trials per (model, encoding) pair for the hpo step")
     parser.add_argument(
         "--storage-url",
         help="shared Optuna storage for the hpo step: a Neon Postgres URL (postgresql://...), "

@@ -21,15 +21,13 @@ from optuna.storages import RDBStorage, RetryHeartbeatStaleTrialCallback, fail_s
 from optuna.storages._rdb.models import TrialModel
 from optuna.storages._rdb.storage import _create_scoped_session
 from sqlalchemy import orm
-from sklearn.metrics import f1_score
 from torch import nn
 
-from data.dataset import cb_weights, class_counts, label_index, load_stage, make_loader
+from config import CB, HPO, SEED
+from data import cb_weights, class_counts, label_index, load_stage, make_loader
 from model import CoAtNet0, ConvNeXtT, ResNet50, SwinT, ViTS
-from splitting import SEED
-
-PHASE = "2020"
-ENCODINGS = ("fcgr", "pfcgr")
+from monitor.metrics import evaluate, predict
+from monitor.tracking import normalize_postgres_url
 
 MODELS = {
     "resnet50": ResNet50,
@@ -39,41 +37,21 @@ MODELS = {
     "convnextt": ConvNeXtT,
 }
 
-N_TRIALS = 30
-EPOCHS = 50
-# score = mean val macro-F1 of the last K epochs, prevents noise
-LAST_K = 3  
-SUBSET_FRAC = 1
-WORKERS = 4
-SEEDS = (SEED,) # one fixed seed per trial so trials differ only by their HPs
-
-HEARTBEAT_INTERVAL = 60  # seconds between storage heartbeats
-GRACE_PERIOD = 720 # a RUNNING trial silent this long is considered dead (crash/kill)
-MAX_RETRY = 3 # crashed trials are re-queued this many times
-CKPT_EVERY = 5 # epochs between HF checkpoint uploads (also on the last epoch)
-
-STUDY_DB = Path("meta/hpo/hpo.db")
-OUT_DIR = Path("meta")
-
 
 def storage_url_str(storage_url=None):
     """The resolved storage URL for display/reporting (does not touch the DB)."""
     if not storage_url:
-        return f"sqlite:///{STUDY_DB}"
-    if storage_url.startswith(("postgres://", "postgresql://")):
-        return storage_url.replace("postgres://", "postgresql+psycopg2://", 1).replace(
-            "postgresql://", "postgresql+psycopg2://", 1
-        )
-    return storage_url
+        return f"sqlite:///{HPO.local_study_db}"
+    return normalize_postgres_url(storage_url, driver="postgresql+psycopg2")
 
 
 def build_storage(storage_url=None):
     """RDB storage (local SQLite or Neon Postgres) with heartbeats for crash recovery."""
     return RDBStorage(
         storage_url_str(storage_url),
-        heartbeat_interval=HEARTBEAT_INTERVAL,
-        grace_period=GRACE_PERIOD,
-        heartbeat_stale_trial_callback=RetryHeartbeatStaleTrialCallback(max_retry=MAX_RETRY),
+        heartbeat_interval=HPO.heartbeat_interval,
+        grace_period=HPO.grace_period,
+        heartbeat_stale_trial_callback=RetryHeartbeatStaleTrialCallback(max_retry=HPO.max_retry),
     )
 
 
@@ -112,8 +90,8 @@ def fail_orphaned_trials(study):
 
 
 def chosen_beta(encoding):
-    """CB beta frozen by the cb step (meta/cb_tune.json), or 0 for plain CE."""
-    path = Path("meta/cb_tune.json")
+    """CB beta frozen by the cb step (CB.out), or 0 for plain CE."""
+    path = CB.out
     if path.exists():
         report = json.loads(path.read_text())
         if encoding in report:
@@ -121,23 +99,7 @@ def chosen_beta(encoding):
     return 0.0
 
 
-def predict(model, loader):
-    model.eval()
-    device = next(model.parameters()).device
-    preds, targets = [], []
-    with torch.no_grad():
-        for x, y in loader:
-            preds.append(model(x.to(device)).argmax(1).cpu())
-            targets.append(y)
-    return torch.cat(targets).numpy(), torch.cat(preds).numpy()
-
-
-def evaluate(model, loader):
-    targets, preds = predict(model, loader)
-    return f1_score(targets, preds, average="macro", zero_division=0)
-
-
-def train_eval(model_name, encoding, train_ds, val_ds, num_clades, beta, hp, seed, trial, hf_repo=None, ckpt_every=CKPT_EVERY, ckpt_dir=None):
+def train_eval(model_name, encoding, train_ds, val_ds, num_clades, beta, hp, seed, trial, hf_repo=None, ckpt_every=HPO.ckpt_every, ckpt_dir=None):
     """Train one trial's config; per-epoch pruning; returns (per-epoch val macro-F1s, model)."""
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -148,8 +110,8 @@ def train_eval(model_name, encoding, train_ds, val_ds, num_clades, beta, hp, see
     model = MODELS[model_name](num_classes=num_clades, positional=positional).to(device)
     weights = torch.as_tensor(cb_weights(class_counts(train_ds, num_clades), beta), dtype=torch.float32)
     loss = nn.CrossEntropyLoss(weight=weights).to(device)
-    train_loader = make_loader(train_ds, hp["batch_size"], shuffle=True, workers=WORKERS, seed=seed)
-    val_loader = make_loader(val_ds, hp["batch_size"], workers=WORKERS)
+    train_loader = make_loader(train_ds, hp["batch_size"], shuffle=True, workers=HPO.workers, seed=seed)
+    val_loader = make_loader(val_ds, hp["batch_size"], workers=HPO.workers)
 
     lr, wd = hp["lr"], hp["weight_decay"]
     if hp["optimizer"] == "sgd":
@@ -159,7 +121,7 @@ def train_eval(model_name, encoding, train_ds, val_ds, num_clades, beta, hp, see
     else:
         optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=wd)
     scheduler = (
-        torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=EPOCHS)
+        torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=HPO.epochs)
         if hp["scheduler"] == "cosine"
         else None
     )
@@ -183,7 +145,7 @@ def train_eval(model_name, encoding, train_ds, val_ds, num_clades, beta, hp, see
         elif ckpt:
             print("  HF checkpoint is from a different trial config, starting fresh", flush=True)
 
-    for epoch in range(start_epoch, EPOCHS + 1):
+    for epoch in range(start_epoch, HPO.epochs + 1):
         model.train()
         for x, y in train_loader:
             x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
@@ -195,15 +157,15 @@ def train_eval(model_name, encoding, train_ds, val_ds, num_clades, beta, hp, see
             scheduler.step()
         f1 = evaluate(model, val_loader)
         f1s.append(f1)
-        trial.report(float(np.mean(f1s[-LAST_K:])), epoch)
+        trial.report(float(np.mean(f1s[-HPO.last_k:])), epoch)
         if trial.should_prune():
-            raise optuna.TrialPruned(f"pruned at epoch {epoch}/{EPOCHS} (val macro-F1 {f1:.4f})")
-        if hf_repo and (epoch % ckpt_every == 0 or epoch == EPOCHS):
+            raise optuna.TrialPruned(f"pruned at epoch {epoch}/{HPO.epochs} (val macro-F1 {f1:.4f})")
+        if hf_repo and (epoch % ckpt_every == 0 or epoch == HPO.epochs):
             hf_ckpt.save(
                 hf_repo,
                 f"hpo/{model_name}_{encoding}/resume.pt",
                 {
-                    "model": model_name, "encoding": encoding, "phase": PHASE, "seed": seed,
+                    "model": model_name, "encoding": encoding, "phase": HPO.phase, "seed": seed,
                     "num_classes": num_clades, "hp": hp, "epoch": epoch, "f1s": f1s,
                     "model_state": model.state_dict(),
                     "optimizer_state": optimizer.state_dict(),
@@ -215,14 +177,14 @@ def train_eval(model_name, encoding, train_ds, val_ds, num_clades, beta, hp, see
     return f1s, model
 
 
-def tune_pair(model_name, encoding, data_dir, n_trials, storage_url=None, out_dir=OUT_DIR, hf_repo=None, ckpt_every=CKPT_EVERY):
+def tune_pair(model_name, encoding, data_dir, n_trials, storage_url=None, out_dir=HPO.out_dir, hf_repo=None, ckpt_every=HPO.ckpt_every):
     """Run (or resume) one (model, encoding) study; returns the winner's value and params."""
-    print(f"[{model_name}/{encoding}] loading {PHASE} stage ...", flush=True)
+    print(f"[{model_name}/{encoding}] loading {HPO.phase} stage ...", flush=True)
     beta = chosen_beta(encoding)
-    print(f"  CB beta {beta} (from meta/cb_tune.json)" if beta else "  unweighted cross-entropy", flush=True)
-    labels = label_index(data_dir, [PHASE])
-    train_ds = load_stage(data_dir, PHASE, "train", encoding, labels, frac=SUBSET_FRAC, seed=SEED)
-    val_ds = load_stage(data_dir, PHASE, "val", encoding, labels, seed=SEED)
+    print(f"  CB beta {beta} (from {CB.out})" if beta else "  unweighted cross-entropy", flush=True)
+    labels = label_index(data_dir, [HPO.phase])
+    train_ds = load_stage(data_dir, HPO.phase, "train", encoding, labels, frac=HPO.subset_frac, seed=SEED)
+    val_ds = load_stage(data_dir, HPO.phase, "val", encoding, labels, seed=SEED)
     print(f"  {len(train_ds):,} train / {len(val_ds):,} val, {len(labels)} clades", flush=True)
 
     best_holder = {}
@@ -239,9 +201,9 @@ def tune_pair(model_name, encoding, data_dir, n_trials, storage_url=None, out_di
             "scheduler": trial.suggest_categorical("scheduler", ("cosine", "none")),
         }
         f1s, model = train_eval(
-            model_name, encoding, train_ds, val_ds, len(labels), beta, hp, SEEDS[0], trial, hf_repo, ckpt_every, ckpt_dir
+            model_name, encoding, train_ds, val_ds, len(labels), beta, hp, HPO.seeds[0], trial, hf_repo, ckpt_every, ckpt_dir
         )
-        value = float(np.mean(f1s[-LAST_K:]))
+        value = float(np.mean(f1s[-HPO.last_k:]))
         if value > best_holder.get("value", -1.0):
             best_holder["value"] = value
             best_holder["params"] = trial.params
@@ -251,7 +213,7 @@ def tune_pair(model_name, encoding, data_dir, n_trials, storage_url=None, out_di
                     hf_repo,
                     f"hpo/{model_name}_{encoding}/best.pt",
                     {
-                        "model": model_name, "encoding": encoding, "phase": PHASE,
+                        "model": model_name, "encoding": encoding, "phase": HPO.phase,
                         "num_classes": len(labels), "positional": encoding == "pfcgr",
                         "params": trial.params, "val_macro_f1": value,
                         "state_dict": best_holder["state_dict"],
@@ -264,7 +226,7 @@ def tune_pair(model_name, encoding, data_dir, n_trials, storage_url=None, out_di
         print("  warning: HF checkpointing enabled but HF_TOKEN is not set; uploads will fail", flush=True)
 
     study = optuna.create_study(
-        study_name=f"{model_name}_{encoding}_{PHASE}",
+        study_name=f"{model_name}_{encoding}_{HPO.phase}",
         storage=build_storage(storage_url),
         sampler=TPESampler(seed=SEED),
         pruner=MedianPruner(n_startup_trials=5, n_warmup_steps=3),
@@ -308,7 +270,7 @@ def tune_pair(model_name, encoding, data_dir, n_trials, storage_url=None, out_di
             {
                 "model": model_name,
                 "encoding": encoding,
-                "phase": PHASE,
+                "phase": HPO.phase,
                 "num_classes": len(labels),
                 "positional": encoding == "pfcgr",
                 "params": best.params,
@@ -326,24 +288,24 @@ def tune_pair(model_name, encoding, data_dir, n_trials, storage_url=None, out_di
     }
 
 
-def run(data_dir=Path("data"), models=None, encodings=None, trials=N_TRIALS, storage_url=None, out_dir=OUT_DIR, hf_repo=None, ckpt_every=CKPT_EVERY):
+def run(data_dir=Path("data"), models=None, encodings=None, trials=HPO.n_trials, storage_url=None, out_dir=HPO.out_dir, hf_repo=None, ckpt_every=HPO.ckpt_every):
     """Bayesian HPO per model x encoding; resumes from the shared storage.
 
     Writes meta/hpo_{model}.json (winning value + params, after each encoding
     finishes so a crash keeps what is already recorded). With hf_repo (arg or
     HF_REPO_ID env), trial weights are checkpointed to the HF Hub every
-    CKPT_EVERY epochs and resumed from there on restart.
+    `HPO.ckpt_every` epochs and resumed from there on restart.
     """
     hf_repo = hf_ckpt.resolve(hf_repo)
     if hf_repo:
         hf_ckpt.ensure_repo(hf_repo)
     model_names = tuple(MODELS) if models is None else tuple(models)
-    encoding_names = ENCODINGS if encodings is None else tuple(encodings)
+    encoding_names = HPO.encodings if encodings is None else tuple(encodings)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     url = storage_url_str(storage_url)
     print(
         f"device: {device}, models {model_names}, encodings {encoding_names}, "
-        f"TPE sampler, {trials} trials x {EPOCHS} epochs, subset frac {SUBSET_FRAC}, "
+        f"TPE sampler, {trials} trials x {HPO.epochs} epochs, subset frac {HPO.subset_frac}, "
         f"storage {url}" + (f", HF checkpoints {hf_repo}" if hf_repo else ""),
         flush=True,
     )
@@ -370,26 +332,26 @@ def run(data_dir=Path("data"), models=None, encodings=None, trials=N_TRIALS, sto
 def parse_args():
     parser = argparse.ArgumentParser(description="Optuna Bayesian HPO per architecture x encoding")
     parser.add_argument("--models", nargs="+", choices=MODELS, default=None, help="architectures to tune (default: all)")
-    parser.add_argument("--encodings", nargs="+", choices=ENCODINGS, default=None, help="encodings to tune (default: both)")
-    parser.add_argument("--trials", type=int, default=N_TRIALS, help="trials per (model, encoding) pair")
+    parser.add_argument("--encodings", nargs="+", choices=HPO.encodings, default=None, help="encodings to tune (default: both)")
+    parser.add_argument("--trials", type=int, default=HPO.n_trials, help="trials per (model, encoding) pair")
     parser.add_argument(
         "--storage-url",
         default=None,
     )
     parser.add_argument("--data-dir", type=Path, default=Path("data"))
-    parser.add_argument("--out-dir", type=Path, default=OUT_DIR, help="directory for the per-model hpo_{model}.json reports")
+    parser.add_argument("--out-dir", type=Path, default=HPO.out_dir, help="directory for the per-model hpo_{model}.json reports")
     parser.add_argument(
         "--hf-repo",
         default=None,
         help="HF model repo (e.g. <user>/fcgr-ckpt) for mid-trial weight checkpoints; "
         "auth via HF_TOKEN, also settable through HF_REPO_ID (default: disabled)",
     )
-    parser.add_argument("--ckpt-every", type=int, default=CKPT_EVERY, help="epochs between HF checkpoint uploads")
+    parser.add_argument("--ckpt-every", type=int, default=HPO.ckpt_every, help="epochs between HF checkpoint uploads")
     parser.add_argument("--reset", action="store_true", help="delete the local study database and start fresh (does not reset a Neon storage)")
     return parser.parse_args()
 
 if __name__ == "__main__":
     args = parse_args()
-    if args.reset and STUDY_DB.exists():
-        STUDY_DB.unlink()
+    if args.reset and HPO.local_study_db.exists():
+        HPO.local_study_db.unlink()
     run(args.data_dir, args.models, args.encodings, args.trials, args.storage_url, args.out_dir, args.hf_repo, args.ckpt_every)

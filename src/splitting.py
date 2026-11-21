@@ -10,9 +10,9 @@ import zstandard as zstd
 from Bio import SeqIO
 from sklearn.model_selection import train_test_split
 
+from config import SEED
 from data import K, kmer_windows
 
-SEED = 5
 MIN_YEAR = 2020
 MAX_YEAR = 2026
 MIN_GENOME_LENGTH = 25_000
