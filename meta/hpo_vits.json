@@ -1,0 +1,22 @@
+{
+  "fcgr": {
+    "value": 0.9942226906928363,
+    "params": {
+      "lr": 1.4915514126495446e-05,
+      "weight_decay": 9.766441082106741e-06,
+      "batch_size": 64,
+      "optimizer": "adam",
+      "scheduler": "none"
+    }
+  },
+  "pfcgr": {
+    "value": 0.9980155967921771,
+    "params": {
+      "lr": 2.631167700884405e-05,
+      "weight_decay": 0.0013343726806027635,
+      "batch_size": 128,
+      "optimizer": "adamw",
+      "scheduler": "cosine"
+    }
+  }
+}
