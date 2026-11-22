@@ -5,7 +5,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 
-from config import HPO  # noqa: E402
+from config import ENCODINGS, HPO, JOINT  # noqa: E402
 from encode import discover_keys, encode_stages  # noqa: E402
 from scaling import scale_stages  # noqa: E402
 from splitting import split_stages  # noqa: E402
@@ -16,7 +16,7 @@ DATASETS = {
     "open100k": ("https://data.nextstrain.org/files/ncov/open/100k", "metadata.tsv.xz", "sequences.fasta.xz"),
     "open": ("https://data.nextstrain.org/files/ncov/open", "metadata.tsv.zst", "sequences.fasta.zst"),
 }
-STEPS = ("split", "encode", "scale", "cb", "hpo")
+STEPS = ("split", "encode", "scale", "cb", "hpo", "joint")
 
 
 def fetch(dataset, data_dir):
@@ -43,7 +43,8 @@ def parse_args():
     parser.add_argument("--max-per-clade", type=int, help="cap every phase/clade/split, for small algorithm runs")
     parser.add_argument("--max-val-test", type=int, help="cap every phase/clade/val+test split, for small algorithm runs")
     parser.add_argument("--steps", nargs="+", choices=STEPS, default=list(STEPS))
-    parser.add_argument("--models", nargs="+", choices=("resnet50", "coatnet0", "swint", "vits", "convnextt"), help="architectures for the hpo step (default: all)")
+    parser.add_argument("--models", nargs="+", choices=("resnet50", "coatnet0", "swint", "vits", "convnextt"), help="architectures for the hpo/joint steps (default: all, or every hpo_{model}.json for joint)")
+    parser.add_argument("--encodings", nargs="+", choices=ENCODINGS, help="encodings for the hpo/joint steps (default: both)")
     parser.add_argument("--trials", type=int, default=HPO.n_trials, help="trials per (model, encoding) pair for the hpo step")
     parser.add_argument(
         "--storage-url",
@@ -55,6 +56,23 @@ def parse_args():
         help="HF model repo for mid-trial weight checkpoints (auth via HF_TOKEN, "
         "also via HF_REPO_ID; default: disabled)",
     )
+    parser.add_argument("--ckpt-every", type=int, default=None, help="epochs between HF checkpoint uploads (hpo/joint)")
+    parser.add_argument("--joint-epochs", type=int, default=JOINT.epochs, help="epochs per (model, encoding) for the joint step")
+    parser.add_argument(
+        "--devices",
+        nargs="+",
+        type=int,
+        help="CUDA device ids for the joint step; the first is used (default: first visible GPU)",
+    )
+    parser.add_argument(
+        "--mlflow-uri",
+        help="MLflow tracking URI for the joint step (default: MLFLOW_TRACKING_URI, DB_URL, or local)",
+    )
+    parser.add_argument(
+        "--mlflow-artifact-root",
+        help="artifact root for a new joint experiment, e.g. s3://bucket/prefix (default: MLFLOW_ARTIFACT_ROOT)",
+    )
+    parser.add_argument("--mlflow-experiment", default=JOINT.mlflow_experiment, help="MLflow experiment for the joint step")
     parser.add_argument("--plots", action="store_true", help="overview + per-genome PNGs (small runs only)")
     parser.add_argument("--plots-dir", type=Path, default=Path("docs/images/encodings"))
     return parser.parse_args()
@@ -70,7 +88,7 @@ def main():
         if (args.metadata is None) != (args.fasta is None):
             raise SystemExit("--metadata and --fasta must be given together")
         metadata, fasta = (args.metadata, args.fasta) if args.metadata else fetch(args.dataset, args.data_dir)
-        print("[1/4] split into yearly phases")
+        print("[1/6] split into yearly phases")
         keys = split_stages(metadata, fasta, stage_dir, args.max_per_clade, args.max_val_test)
     else:
         keys = discover_keys(stage_dir)
@@ -78,31 +96,49 @@ def main():
         raise SystemExit(f"no manifests in {stage_dir}; run the split step first")
 
     if "encode" in args.steps:
-        print("[2/4] encode FCGR + PFCGR")
+        print("[2/6] encode FCGR + PFCGR")
         encode_stages(stage_dir, keys, raw_dir)
 
     if "scale" in args.steps:
-        print("[3/4] scale with statistics frozen on the first phase's train split")
+        print("[3/6] scale with statistics frozen on the first phase's train split")
         scale_stages(stage_dir, raw_dir, scaled_dir, keys)
 
     if "cb" in args.steps:
-        print("[4/4] grid-search CB-loss beta on the 2020 stage")
+        print("[4/6] grid-search CB-loss beta on the 2020 stage")
         from tuning import run
 
         run(data_dir=args.data_dir)
 
     if "hpo" in args.steps:
-        print("[5/5] Bayesian hyperparameter optimisation (Optuna) per architecture x encoding")
+        print("[5/6] Bayesian hyperparameter optimisation (Optuna) per architecture x encoding")
         from tuning import run_hpo
 
         run_hpo(
-            data_dir=args.data_dir, models=args.models, trials=args.trials,
+            data_dir=args.data_dir, models=args.models, encodings=args.encodings, trials=args.trials,
             storage_url=args.storage_url, hf_repo=args.hf_repo,
+            ckpt_every=args.ckpt_every or HPO.ckpt_every,
         )
 
-    # TODO(§4.4/§4.6): joint upper bound and per-phase fine-tuning lower bound for the 5 models in
-    #  src/model/, then the continual runs: carry weights across phases, extend the output layer for
-    #  new clades, class-balanced random replay buffer of real images (size fixed in advance).
+    if "joint" in args.steps:
+        print("[6/6] joint training on all phases at once")
+        from training import run_joint_training
+
+        run_joint_training(
+            models=args.models,
+            encodings=args.encodings,
+            data_dir=args.data_dir,
+            epochs=args.joint_epochs,
+            ckpt_every=args.ckpt_every or JOINT.ckpt_every,
+            devices=args.devices,
+            hf_repo=args.hf_repo,
+            mlflow_uri=args.mlflow_uri,
+            mlflow_artifact_root=args.mlflow_artifact_root,
+            experiment=args.mlflow_experiment,
+        )
+
+    # TODO(§4.4/§4.6): per-phase fine-tuning lower bound and the continual runs: carry weights
+    #  across phases, extend the output layer for new clades, class-balanced random replay buffer
+    #  of real images (size fixed in advance).
 
     # TODO(§4.6): after each phase evaluate on the test splits of all phases so far (seen clades only):
     #  average incremental macro-F1, forgetting, feature retention via linear probe, per-clade recall.

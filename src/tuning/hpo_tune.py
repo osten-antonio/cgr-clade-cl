@@ -21,21 +21,11 @@ from optuna.storages import RDBStorage, RetryHeartbeatStaleTrialCallback, fail_s
 from optuna.storages._rdb.models import TrialModel
 from optuna.storages._rdb.storage import _create_scoped_session
 from sqlalchemy import orm
-from torch import nn
 
 from config import CB, HPO, SEED
-from data import cb_weights, class_counts, label_index, load_stage, make_loader
-from model import CoAtNet0, ConvNeXtT, ResNet50, SwinT, ViTS
-from monitor.metrics import evaluate, predict
+from data import label_index, load_stage
 from monitor.tracking import normalize_postgres_url
-
-MODELS = {
-    "resnet50": ResNet50,
-    "coatnet0": CoAtNet0,
-    "swint": SwinT,
-    "vits": ViTS,
-    "convnextt": ConvNeXtT,
-}
+from training.common import MODELS, train_eval as train_eval_common
 
 
 def storage_url_str(storage_url=None):
@@ -101,80 +91,28 @@ def chosen_beta(encoding):
 
 def train_eval(model_name, encoding, train_ds, val_ds, num_clades, beta, hp, seed, trial, hf_repo=None, ckpt_every=HPO.ckpt_every, ckpt_dir=None):
     """Train one trial's config; per-epoch pruning; returns (per-epoch val macro-F1s, model)."""
-
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    torch.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
-
-    positional = encoding == "pfcgr"
-    model = MODELS[model_name](num_classes=num_clades, positional=positional).to(device)
-    weights = torch.as_tensor(cb_weights(class_counts(train_ds, num_clades), beta), dtype=torch.float32)
-    loss = nn.CrossEntropyLoss(weight=weights).to(device)
-    train_loader = make_loader(train_ds, hp["batch_size"], shuffle=True, workers=HPO.workers, seed=seed)
-    val_loader = make_loader(val_ds, hp["batch_size"], workers=HPO.workers)
-
-    lr, wd = hp["lr"], hp["weight_decay"]
-    if hp["optimizer"] == "sgd":
-        optimizer = torch.optim.SGD(model.parameters(), lr=lr, weight_decay=wd, momentum=0.9)
-    elif hp["optimizer"] == "adamw":
-        optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=wd)
-    else:
-        optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=wd)
-    scheduler = (
-        torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=HPO.epochs)
-        if hp["scheduler"] == "cosine"
-        else None
-    )
-    f1s, start_epoch = [], 1
-
-    if hf_repo:
-        try:
-            ckpt = hf_ckpt.load(hf_repo, f"hpo/{model_name}_{encoding}/resume.pt", local_dir=ckpt_dir)
-        except Exception as e:
-            ckpt = None
-            print(f"  warning: HF checkpoint download failed ({e}); starting fresh", flush=True)
-        identity = (ckpt["model"], ckpt["encoding"], ckpt["hp"], ckpt["seed"], ckpt["num_classes"]) if ckpt else None
-        if identity == (model_name, encoding, hp, seed, num_clades):
-            model.load_state_dict(ckpt["model_state"])
-            optimizer.load_state_dict(ckpt["optimizer_state"])
-            if scheduler is not None and ckpt["scheduler_state"] is not None:
-                scheduler.load_state_dict(ckpt["scheduler_state"])
-            start_epoch = ckpt["epoch"] + 1
-            f1s = list(ckpt["f1s"])
-            print(f"  resumed trial from HF checkpoint at epoch {ckpt['epoch']}", flush=True)
-        elif ckpt:
-            print("  HF checkpoint is from a different trial config, starting fresh", flush=True)
-
-    for epoch in range(start_epoch, HPO.epochs + 1):
-        model.train()
-        for x, y in train_loader:
-            x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
-            optimizer.zero_grad(set_to_none=True)
-            loss(model(x), y).backward()
-            nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            optimizer.step()
-        if scheduler is not None:
-            scheduler.step()
-        f1 = evaluate(model, val_loader)
-        f1s.append(f1)
-        trial.report(float(np.mean(f1s[-HPO.last_k:])), epoch)
+    def report(epoch, metrics):
+        trial.report(metrics["score"], epoch)
         if trial.should_prune():
-            raise optuna.TrialPruned(f"pruned at epoch {epoch}/{HPO.epochs} (val macro-F1 {f1:.4f})")
-        if hf_repo and (epoch % ckpt_every == 0 or epoch == HPO.epochs):
-            hf_ckpt.save(
-                hf_repo,
-                f"hpo/{model_name}_{encoding}/resume.pt",
-                {
-                    "model": model_name, "encoding": encoding, "phase": HPO.phase, "seed": seed,
-                    "num_classes": num_clades, "hp": hp, "epoch": epoch, "f1s": f1s,
-                    "model_state": model.state_dict(),
-                    "optimizer_state": optimizer.state_dict(),
-                    "scheduler_state": scheduler.state_dict() if scheduler else None,
-                },
-                local_dir=ckpt_dir,
+            raise optuna.TrialPruned(
+                f"pruned at epoch {epoch}/{HPO.epochs} (val macro-F1 {metrics['f1']:.4f})"
             )
 
-    return f1s, model
+    return train_eval_common(
+        model_name, encoding, train_ds, train_ds, val_ds, num_clades, beta, hp,
+        seed=seed,
+        epochs=HPO.epochs,
+        last_k=HPO.last_k,
+        workers=HPO.workers,
+        device=torch.device("cuda" if torch.cuda.is_available() else "cpu"),
+        ckpt_every=ckpt_every,
+        hf_repo=hf_repo,
+        ckpt_dir=ckpt_dir,
+        checkpoint=hf_repo is not None,
+        resume_path=f"hpo/{model_name}_{encoding}/resume.pt",
+        identity_extra=(),
+        report=report,
+    )
 
 
 def tune_pair(model_name, encoding, data_dir, n_trials, storage_url=None, out_dir=HPO.out_dir, hf_repo=None, ckpt_every=HPO.ckpt_every):

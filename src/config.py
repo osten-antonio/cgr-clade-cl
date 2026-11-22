@@ -57,5 +57,26 @@ class HpoConfig:
     out_dir: Path = META_DIR
 
 
+@dataclass(frozen=True)
+class JointConfig:
+    """Joint training on every yearly phase at once (src/training/joint.py)."""
+
+    encodings: tuple[str, ...] = ENCODINGS
+    epochs: int = EPOCHS
+    last_k: int = LAST_K
+    seed: int = SEED
+    subset_frac: float = 1.0
+    workers: int = WORKERS  # DataLoader workers *per training process*
+    ckpt_every: int = 5  # epochs between resume/best HF uploads (also on the last epoch)
+
+    mlflow_experiment: str = "joint"
+
+    hpo_dir: Path = META_DIR  # meta/hpo_{model}.json
+    reports_dir: Path = META_DIR / "joint"
+    weights_dir: Path = META_DIR / "weights"
+    ckpt_dir: Path = META_DIR / "ckpts"
+
+
 CB = CbTuneConfig()
 HPO = HpoConfig()
+JOINT = JointConfig()

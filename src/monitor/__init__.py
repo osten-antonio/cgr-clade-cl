@@ -9,6 +9,7 @@ from .metrics import (
     predict,
 )
 from .tracking import (
+    artifact_root,
     configure,
     is_main_process,
     log_metrics,
@@ -18,6 +19,7 @@ from .tracking import (
 
 __all__ = [
     "StageTracker",
+    "artifact_root",
     "classification_metrics",
     "configure",
     "evaluate",
