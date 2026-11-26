@@ -1,7 +1,8 @@
 """Continual training through the yearly phases (§4.6).
 
-One model is carried from phase to phase; its classifier head grows for clades that
-enter at each phase. Two independent strategies:
+Like joint training, the models of one encoding stay resident together and share a
+single epoch loop per phase; only the classifier head is rebuilt between phases.
+Two independent strategies:
 
     finetune  train on the current phase only (lower bound)
     replay    current phase + a class-balanced random buffer of real earlier images
@@ -29,7 +30,7 @@ from torch.utils.data import ConcatDataset
 import hf_ckpt
 from config import CONTINUAL, ENCODINGS
 from data import joint_dataset, label_index, load_stage, make_loader, phases
-from monitor import StageTracker, tracking
+from monitor import StageTracker, evaluate, tracking
 from training import common
 
 STRATEGIES = ("finetune", "replay")
@@ -105,17 +106,23 @@ def _mlflow_run(client, experiment_id, job, run_id):
     return run.info.run_id
 
 
-def run_job(job, client=None, experiment_id=None):
-    """Carry one model through every phase with one strategy; returns the report dict."""
+def prepare_job(job, client, experiment_id, labels_per_phase=None):
+    """Load one job's HPO weights and resume state, then open its MLflow run."""
     strategy, model_name, encoding = job["strategy"], job["model"], job["encoding"]
     data_dir, phase_list, epochs = job["data_dir"], job["phases"], job["epochs"]
-    hp, workers = job["hp"], job["workers"]
     tag = f"{strategy}/{model_name}/{encoding}"
     prefix = f"continual/{strategy}/{model_name}_{encoding}"
-    labels_per_phase = arrival_labels(data_dir, phase_list)
+    labels_per_phase = labels_per_phase or arrival_labels(data_dir, phase_list)
+    hpo_ckpt = None
+    if job.get("init_from_hpo", True):
+        hpo_ckpt = common.load_hpo_weights(
+            model_name, encoding, job["hf_repo"], job["ckpt_dir"], job["weights_dir"]
+        )
+    init_kind = "hpo" if hpo_ckpt is not None else "scratch"
+    hpo_value = float(hpo_ckpt["val_macro_f1"]) if hpo_ckpt and "val_macro_f1" in hpo_ckpt else None
     identity = (
-        strategy, model_name, encoding, hp, job["seed"], epochs, job["buffer_size"],
-        job["beta"], job["subset_frac"], tuple(phase_list),
+        strategy, model_name, encoding, job["hp"], job["seed"], epochs, job["buffer_size"],
+        job["beta"], job["subset_frac"], tuple(phase_list), init_kind, hpo_value,
     )
 
     tracker, history, done, state, run_id = StageTracker(), [], -1, None, None
@@ -125,99 +132,213 @@ def run_job(job, client=None, experiment_id=None):
         tracker.updates, tracker.best_macro_f1 = saved["updates"], saved["best"]
         print(f"[{tag}] resuming after phase {phase_list[done]}", flush=True)
     run_id = _mlflow_run(client, experiment_id, job, run_id)
+    return {
+        "job": job, "tag": tag, "prefix": prefix, "labels_per_phase": labels_per_phase,
+        "hpo_ckpt": hpo_ckpt, "identity": identity, "tracker": tracker, "history": history,
+        "done": done, "state": state, "run_id": run_id,
+        "rng": np.random.default_rng(job["seed"]), "buffer": [], "seen": {},
+    }
 
-    rng = np.random.default_rng(job["seed"])
-    buffer, seen = [], {}
-    for t, phase in enumerate(phase_list):
-        labels = labels_per_phase[t]
-        new = set(labels) - set(labels_per_phase[t - 1] if t else ())
-        train_t = load_stage(data_dir, phase, "train", encoding, labels, frac=job["subset_frac"], seed=job["seed"])
-        if t <= done:  # finished before a restart: only replay the (deterministic) buffer sampling
-            if strategy == "replay":
-                buffer = update_buffer(buffer, train_t, job["buffer_size"], len(labels), rng, seen)
-            continue
 
-        parts = [train_t, *buffer]
-        val_ds, _ = joint_dataset(data_dir, encoding, "val", labels, phase_list=phase_list[: t + 1])
-        print(
-            f"[{tag}] phase {phase}: {len(labels)} clades ({len(new)} new), "
-            f"{len(train_t):,} train + {sum(map(len, buffer)):,} replay images",
-            flush=True,
-        )
-
-        def report(epoch, metrics, t=t):
-            if client is not None:
-                step = t * epochs + epoch
-                client.log_metric(run_id, "train.loss", metrics["loss"], step=step)
-                client.log_metric(run_id, "val.macro_f1", metrics["f1"], step=step)
-                client.log_metric(run_id, "lr", metrics["lr"], step=step)
-
-        f1s, model = common.train_eval(
-            model_name, encoding, ConcatDataset(parts), parts, val_ds, len(labels), job["beta"], hp,
-            seed=job["seed"], epochs=epochs, last_k=job["last_k"], workers=workers, device=job["device"],
-            ckpt_every=job["ckpt_every"], resume_path=f"{prefix}/resume.pt", hf_repo=job["hf_repo"],
-            ckpt_dir=job["ckpt_dir"], identity_extra=identity[:1] + (phase,) + identity[5:],
-            report=report, init_state=state,
-        )
-
-        loaders = {
-            p: make_loader(load_stage(data_dir, p, "test", encoding, labels), hp["batch_size"], workers=workers)
-            for p in phase_list[: t + 1]
-        }
-        tracker.labels = labels
-        stage = tracker.update(model, phase, loaders, seen=set(labels.values()), new={labels[c] for c in new})
-        history.append({"phase": phase, "num_classes": len(labels), "new_clades": sorted(new), "val_macro_f1": f1s})
-        print(
-            f"[{tag}] after {phase}: incremental macro-F1 {stage['average_incremental_accuracy']:.4f}, "
-            f"forgetting {stage['forgetting']:.4f}, plasticity {stage['plasticity']:.4f}, "
-            f"stability {stage['stability']:.4f}",
-            flush=True,
-        )
-        if client is not None:
-            step = (t + 1) * epochs
-            for key in ("average_incremental_accuracy", "forgetting", "plasticity", "stability"):
-                client.log_metric(run_id, f"stage.{key}", stage[key], step=step)
-            for p, m in stage["per_stage"].items():
-                client.log_metric(run_id, f"test.{p}.macro_f1", m["macro_f1"], step=step)
-
-        if strategy == "replay":
-            buffer = update_buffer(buffer, train_t, job["buffer_size"], len(labels), rng, seen)
-        state = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
-        del model  # free GPU memory before the next phase builds its model
-        hf_ckpt.save(
-            job["hf_repo"], f"{prefix}/stage.pt",
-            {
-                "identity": identity, "stage": t, "model_state": state, "history": history,
-                "updates": tracker.updates, "best": tracker.best_macro_f1, "run_id": run_id,
-            },
-            local_dir=job["ckpt_dir"],
-        )
-
-    weights = Path(job["weights_dir"]) / f"continual_{strategy}_{model_name}_{encoding}.pt"
-    weights.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(
-        {
-            "model": model_name, "encoding": encoding, "strategy": strategy, "phases": list(phase_list),
-            "labels": labels_per_phase[-1], "positional": encoding == "pfcgr", "state_dict": state,
-        },
-        weights,
-    )
+def finalize_job(ctx, labels_per_phase):
+    """Write the final weights and report for one job of a completed group."""
+    job, prefix = ctx["job"], ctx["prefix"]
+    strategy, model_name, encoding = job["strategy"], job["model"], job["encoding"]
+    final = {
+        "model": model_name, "encoding": encoding, "strategy": strategy, "phases": list(job["phases"]),
+        "labels": labels_per_phase[-1], "positional": encoding == "pfcgr", "state_dict": ctx["state"],
+    }
+    if job["hf_repo"]:  # upload the final model; keep no local copy
+        hf_ckpt.save(job["hf_repo"], f"{prefix}/final.pt", final)
+        weights = f"{job['hf_repo']}/{prefix}/final.pt"
+    else:
+        path = Path(job["weights_dir"]) / f"continual_{strategy}_{model_name}_{encoding}.pt"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(final, path)
+        weights = str(path)
     result = {
-        "strategy": strategy, "model": model_name, "encoding": encoding, "params": hp, "beta": job["beta"],
-        "epochs_per_phase": epochs, "buffer_size": job["buffer_size"] if strategy == "replay" else 0,
-        "seed": job["seed"], "phases": list(phase_list), "labels": labels_per_phase[-1],
-        "history": history, "stages": tracker.updates, "weights": str(weights),
+        "strategy": strategy, "model": model_name, "encoding": encoding, "params": job["hp"], "beta": job["beta"],
+        "epochs_per_phase": job["epochs"], "buffer_size": job["buffer_size"] if strategy == "replay" else 0,
+        "seed": job["seed"], "phases": list(job["phases"]), "labels": labels_per_phase[-1],
+        "history": ctx["history"], "stages": ctx["tracker"].updates, "weights": weights,
     }
     path = Path(job["reports_dir"]) / f"continual_{strategy}_{model_name}_{encoding}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(result, indent=2))
     if job["hf_repo"]:
         hf_ckpt.save_json(job["hf_repo"], f"continual/{path.name}", result)
-    if client is not None:
-        client.log_dict(run_id, result, "report.json")
-        client.set_terminated(run_id)
-    print(f"[{tag}] wrote {path}", flush=True)
+    if ctx["run_id"] is not None:
+        client = ctx.get("client")
+        if client is not None:
+            client.log_dict(ctx["run_id"], result, "report.json")
+            client.set_terminated(ctx["run_id"])
+    print(f"[{ctx['tag']}] wrote {path}", flush=True)
     return result
+
+
+def run_group(group, client=None, experiment_id=None):
+    """Carry all models of one strategy x encoding through every phase together.
+
+    Like joint training, the models of one encoding stay resident and share a single
+    epoch loop per phase; only the classifier head is rebuilt between phases.
+    """
+    job0 = group[0]
+    strategy, encoding = job0["strategy"], job0["encoding"]
+    data_dir, phase_list, epochs = job0["data_dir"], job0["phases"], job0["epochs"]
+    labels_per_phase = arrival_labels(data_dir, phase_list)
+    contexts = [prepare_job(job, client, experiment_id, labels_per_phase) for job in group]
+    for ctx in contexts:
+        ctx["client"] = client
+
+    for t, phase in enumerate(phase_list):
+        labels = labels_per_phase[t]
+        new = set(labels) - set(labels_per_phase[t - 1] if t else ())
+        # the label space and the phase data are model-independent: load them once
+        train_t = load_stage(data_dir, phase, "train", encoding, labels, frac=job0["subset_frac"], seed=job0["seed"])
+        val_ds, _ = joint_dataset(data_dir, encoding, "val", labels, phase_list=phase_list[: t + 1])
+        test_ds = {p: load_stage(data_dir, p, "test", encoding, labels) for p in phase_list[: t + 1]}
+
+        active = []
+        for ctx in contexts:
+            job = ctx["job"]
+            if t <= ctx["done"]:  # finished before a restart: only replay the (deterministic) buffer sampling
+                if strategy == "replay":
+                    ctx["buffer"] = update_buffer(
+                        ctx["buffer"], train_t, job["buffer_size"], len(labels), ctx["rng"], ctx["seen"]
+                    )
+                continue
+            active.append(ctx)
+            print(
+                f"[{ctx['tag']}] phase {phase}: {len(labels)} clades ({len(new)} new), "
+                f"{len(train_t):,} train + {sum(map(len, ctx['buffer'])):,} replay images",
+                flush=True,
+            )
+
+        for ctx in active:
+            job, hp, workers = ctx["job"], ctx["job"]["hp"], ctx["job"]["workers"]
+            f1s, model, trainer, report = None, None, None, None
+            if t == 0 and ctx["state"] is None and ctx["hpo_ckpt"] is not None:
+                model = common.MODELS[job["model"]](
+                    num_classes=len(labels), positional=encoding == "pfcgr"
+                ).to(job["device"])
+                try:
+                    model.load_state_dict(ctx["hpo_ckpt"]["state_dict"])
+                except RuntimeError as e:
+                    print(
+                        f"  warning: HPO weights for {job['model']}/{encoding} do not fit {phase} ({e}); "
+                        "training it from scratch",
+                        flush=True,
+                    )
+                    del model
+                    model = None
+                else:
+                    f1s = [evaluate(model, make_loader(val_ds, hp["batch_size"], workers=workers))]
+                    print(
+                        f"[{ctx['tag']}] phase {phase}: initialised from HPO best "
+                        f"(val macro-F1 {f1s[-1]:.4f}); no training",
+                        flush=True,
+                    )
+                    if client is not None:
+                        client.log_metric(ctx["run_id"], "val.macro_f1", f1s[-1], step=t * epochs)
+            if model is None:
+                def report(epoch, metrics, ctx=ctx, t=t, epochs=epochs):
+                    if client is not None:
+                        step = t * epochs + epoch
+                        client.log_metric(ctx["run_id"], "train.loss", metrics["loss"], step=step)
+                        client.log_metric(ctx["run_id"], "val.macro_f1", metrics["f1"], step=step)
+                        client.log_metric(ctx["run_id"], "lr", metrics["lr"], step=step)
+
+                parts = [train_t, *ctx["buffer"]]
+                trainer = common.Trainer(
+                    job["model"], encoding, ConcatDataset(parts), parts, val_ds, len(labels), job["beta"], hp,
+                    seed=job["seed"], epochs=epochs, last_k=job["last_k"], workers=workers, device=job["device"],
+                    ckpt_every=job["ckpt_every"], resume_path=f"{ctx['prefix']}/resume.pt",
+                    hf_repo=job["hf_repo"], ckpt_dir=job["ckpt_dir"],
+                    identity_extra=ctx["identity"][:1] + (phase,) + ctx["identity"][5:],
+                    init_state=ctx["state"],
+                )
+                model = trainer.model
+                f1s = trainer.f1s
+            ctx.update(model=model, trainer=trainer, f1s=f1s, report=report)
+
+        # one epoch loop for every model in this group (as in joint training)
+        for epoch in range(1, epochs + 1):
+            for ctx in active:
+                trainer, job = ctx["trainer"], ctx["job"]
+                if trainer is None or epoch < trainer.start_epoch:
+                    continue
+                total_loss, seen_images = 0.0, 0
+                for x, y in trainer.train_loader:
+                    total_loss += trainer.step(x, y) * len(y)
+                    seen_images += len(y)
+                if trainer.scheduler is not None:
+                    trainer.scheduler.step()
+                trainer.f1s.append(trainer.evaluate())
+                metrics = trainer.epoch_metrics(total_loss / max(seen_images, 1))
+                ctx["report"](epoch, metrics)
+                print(
+                    f"  [{ctx['tag']}] epoch {epoch}/{epochs}: train loss {metrics['loss']:.4f}, "
+                    f"val macro-F1 {metrics['f1']:.4f}, score {metrics['score']:.4f}",
+                    flush=True,
+                )
+                if epoch % job["ckpt_every"] == 0 or epoch == epochs:
+                    trainer.save(epoch)
+
+        for ctx in active:
+            job, hp = ctx["job"], ctx["job"]["hp"]
+            model, f1s = ctx["model"], ctx["f1s"]
+            loaders = {p: make_loader(test_ds[p], hp["batch_size"], workers=job["workers"]) for p in phase_list[: t + 1]}
+            tracker = ctx["tracker"]
+            tracker.labels = labels
+            stage = tracker.update(model, phase, loaders, seen=set(labels.values()), new={labels[c] for c in new})
+            ctx["history"].append({"phase": phase, "num_classes": len(labels), "new_clades": sorted(new), "val_macro_f1": f1s})
+            print(
+                f"[{ctx['tag']}] after {phase}: incremental macro-F1 {stage['average_incremental_accuracy']:.4f}, "
+                f"forgetting {stage['forgetting']:.4f}, plasticity {stage['plasticity']:.4f}, "
+                f"stability {stage['stability']:.4f}",
+                flush=True,
+            )
+            if client is not None:
+                step = (t + 1) * epochs
+                for key in ("average_incremental_accuracy", "forgetting", "plasticity", "stability"):
+                    client.log_metric(ctx["run_id"], f"stage.{key}", stage[key], step=step)
+                for p, m in stage["per_stage"].items():
+                    client.log_metric(ctx["run_id"], f"test.{p}.macro_f1", m["macro_f1"], step=step)
+            if strategy == "replay":
+                ctx["buffer"] = update_buffer(
+                    ctx["buffer"], train_t, job["buffer_size"], len(labels), ctx["rng"], ctx["seen"]
+                )
+            ctx["state"] = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
+            del model, loaders
+            ctx["model"] = None
+            ctx["trainer"] = None
+            hf_ckpt.save(
+                job["hf_repo"], f"{ctx['prefix']}/stage.pt",
+                {
+                    "identity": ctx["identity"], "stage": t, "model_state": ctx["state"],
+                    "history": ctx["history"], "updates": tracker.updates,
+                    "best": tracker.best_macro_f1, "run_id": ctx["run_id"],
+                },
+                local_dir=job["ckpt_dir"],
+            )
+            if job["hf_repo"]:  # per-year weights live on the Hub only (no local copy)
+                hf_ckpt.save(
+                    job["hf_repo"], f"{ctx['prefix']}/{phase}.pt",
+                    {
+                        "model": job["model"], "encoding": encoding, "strategy": strategy, "phase": phase,
+                        "num_classes": len(labels), "labels": labels, "positional": encoding == "pfcgr",
+                        "params": hp, "beta": job["beta"], "seed": job["seed"],
+                        "val_macro_f1": f1s[-1], "state_dict": ctx["state"],
+                    },
+                )
+        del train_t, val_ds, test_ds
+
+    return [finalize_job(ctx, labels_per_phase) for ctx in contexts]
+
+
+def run_job(job, client=None, experiment_id=None):
+    """Backward-compatible single-job entry point: one model through every phase."""
+    return run_group([job], client, experiment_id)[0]
 
 
 def run(
@@ -232,6 +353,7 @@ def run(
     seed=CONTINUAL.seed,
     workers=CONTINUAL.workers,
     ckpt_every=CONTINUAL.ckpt_every,
+    init_from_hpo=CONTINUAL.init_from_hpo,
     devices=None,
     hf_repo=None,
     mlflow_uri=None,
@@ -242,7 +364,7 @@ def run(
     weights_dir=CONTINUAL.weights_dir,
     ckpt_dir=CONTINUAL.ckpt_dir,
 ):
-    """Run every strategy x model x encoding as an independent job, one after another."""
+    """Run the 5 models of one encoding together per strategy, one encoding at a time."""
     phase_list = phases(data_dir)
     if not phase_list:
         raise FileNotFoundError(f"no phase manifests in {Path(data_dir) / 'stages'}; run the split step first")
@@ -266,30 +388,50 @@ def run(
     if torch.cuda.is_available() and devices is None:
         devices = tuple(range(torch.cuda.device_count()))
     device = common.device_for(devices)
+
+    hpo_by_model = {model_name: common.load_hpo(model_name, hpo_dir) for model_name in model_names}
+    jobs = []
+    for strategy in strategies:
+        for model_name in model_names:
+            hpo = hpo_by_model[model_name]
+            for encoding in encoding_names:
+                jobs.append(
+                    {
+                        "strategy": strategy, "model": model_name, "encoding": encoding,
+                        "hp": hpo[encoding]["params"], "beta": common.chosen_beta(encoding),
+                        "data_dir": Path(data_dir), "phases": tuple(phase_list), "epochs": int(epochs),
+                        "last_k": max(1, int(last_k)), "buffer_size": int(buffer_size),
+                        "subset_frac": float(subset_frac), "seed": int(seed), "workers": int(workers),
+                        "ckpt_every": max(1, int(ckpt_every)), "device": device, "hf_repo": hf_repo,
+                        "init_from_hpo": bool(init_from_hpo),
+                        "reports_dir": Path(reports_dir), "weights_dir": Path(weights_dir),
+                        "ckpt_dir": Path(ckpt_dir),
+                    }
+                )
     print(
         f"device: {device}, strategies {list(strategies)}, models {list(model_names)}, "
-        f"encodings {list(encoding_names)}, phases {phase_list}, {epochs} epochs/phase, MLflow {uri}",
+        f"encodings {list(encoding_names)}, phases {phase_list}, {epochs} epochs/phase, "
+        f"{len(model_names)} models per encoding share one epoch loop, "
+        f"2020 init {'from HPO best (HF)' if init_from_hpo else 'from scratch'}, MLflow {uri}",
         flush=True,
     )
 
-    results = []
+    by_key = {}
     for strategy in strategies:
-        for model_name in model_names:
-            hpo = common.load_hpo(model_name, hpo_dir)
-            for encoding in encoding_names:
-                job = {
-                    "strategy": strategy, "model": model_name, "encoding": encoding,
-                    "hp": hpo[encoding]["params"], "beta": common.chosen_beta(encoding),
-                    "data_dir": Path(data_dir), "phases": tuple(phase_list), "epochs": int(epochs),
-                    "last_k": max(1, int(last_k)), "buffer_size": int(buffer_size),
-                    "subset_frac": float(subset_frac), "seed": int(seed), "workers": int(workers),
-                    "ckpt_every": max(1, int(ckpt_every)), "device": device, "hf_repo": hf_repo,
-                    "reports_dir": Path(reports_dir), "weights_dir": Path(weights_dir), "ckpt_dir": Path(ckpt_dir),
-                }
-                results.append(run_job(job, client, experiment_id))
-                if device.type == "cuda":
-                    torch.cuda.empty_cache()
-    return results
+        for encoding in encoding_names:
+            group = [j for j in jobs if j["strategy"] == strategy and j["encoding"] == encoding]
+            if not group:
+                continue
+            for result in run_group(group, client, experiment_id):
+                by_key[(result["strategy"], result["model"], result["encoding"])] = result
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+    return [
+        by_key[(strategy, model_name, encoding)]
+        for strategy in strategies
+        for model_name in model_names
+        for encoding in encoding_names
+    ]
 
 
 def parse_args():
@@ -308,6 +450,12 @@ def parse_args():
     parser.add_argument("--seed", type=int, default=CONTINUAL.seed)
     parser.add_argument("--workers", type=int, default=CONTINUAL.workers, help="DataLoader workers")
     parser.add_argument("--ckpt-every", type=int, default=CONTINUAL.ckpt_every, help="epochs between checkpoints")
+    parser.add_argument(
+        "--init-from-hpo",
+        action=argparse.BooleanOptionalAction,
+        default=CONTINUAL.init_from_hpo,
+        help="start phase 2020 from the HPO-winning weights on the Hub instead of retraining it",
+    )
     parser.add_argument("--devices", nargs="+", type=int, help="CUDA device ids; the first is used")
     parser.add_argument("--hf-repo", help="HF model repo for checkpoints (HF_TOKEN / HF_REPO_ID; default: disabled)")
     parser.add_argument("--mlflow-uri", help="MLflow tracking URI (default: MLFLOW_TRACKING_URI, DB_URL, or local)")

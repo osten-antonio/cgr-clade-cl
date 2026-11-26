@@ -92,6 +92,8 @@ class ContinualConfig:
     buffer_size: int = 2000
     workers: int = WORKERS
     ckpt_every: int = 5
+    # start phase 2020 from the HPO-winning weights instead of retraining it
+    init_from_hpo: bool = True
 
     mlflow_experiment: str = "continual"
 

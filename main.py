@@ -82,6 +82,12 @@ def parse_args():
         default=CONTINUAL.mlflow_experiment,
         help="MLflow experiment for the finetune/replay steps",
     )
+    parser.add_argument(
+        "--continual-init-from-hpo",
+        action=argparse.BooleanOptionalAction,
+        default=CONTINUAL.init_from_hpo,
+        help="start continual phase 2020 from the HPO-winning Hub weights instead of retraining it",
+    )
     parser.add_argument("--plots", action="store_true", help="overview + per-genome PNGs (small runs only)")
     parser.add_argument("--plots-dir", type=Path, default=Path("docs/images/encodings"))
     return parser.parse_args()
@@ -157,6 +163,7 @@ def main():
                 data_dir=args.data_dir,
                 epochs=args.continual_epochs,
                 ckpt_every=args.ckpt_every or CONTINUAL.ckpt_every,
+                init_from_hpo=args.continual_init_from_hpo,
                 devices=args.devices,
                 hf_repo=args.hf_repo,
                 mlflow_uri=args.mlflow_uri,

@@ -46,6 +46,21 @@ def device_for(devices):
     return torch.device(f"cuda:{devices[0]}") if devices else torch.device("cpu")
 
 
+def load_hpo_weights(model_name, encoding, hf_repo=None, ckpt_dir=None, weights_dir=JOINT.weights_dir):
+    """HPO-winning checkpoint from the Hub (local mirror first) or meta/weights; None if missing."""
+    path_in_repo = f"hpo/{model_name}_{encoding}/best.pt"
+    try:
+        ckpt = hf_ckpt.load(hf_repo, path_in_repo, local_dir=ckpt_dir)
+    except Exception as e:  # noqa: BLE001  (network/auth failure: fall back to the local copy)
+        print(f"  warning: could not load {path_in_repo} ({e}); trying local HPO weights", flush=True)
+        ckpt = None
+    if ckpt is None:
+        path = Path(weights_dir) / f"{model_name}_{encoding}.pt"
+        if path.exists():
+            ckpt = torch.load(path, map_location="cpu", weights_only=True)
+    return ckpt
+
+
 def checkpoint_matches(ckpt, identity):
     """Compare a checkpoint's config against the current one (legacy-aware)."""
     stored = ckpt.get("identity")

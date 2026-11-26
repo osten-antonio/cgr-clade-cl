@@ -140,3 +140,178 @@ def test_run_finetune_and_replay_then_resume(data_dir, tmp_path, monkeypatch, ca
     assert out.count("resuming after phase 2021") == 2
     assert "epoch 1/1" not in out
     assert [r["stages"] for r in again] == [r["stages"] for r in first]
+
+    # without a Hub repo the final model is written locally
+    for result in first:
+        local = tmp_path / "weights" / f"continual_{result['strategy']}_resnet50_fcgr.pt"
+        assert result["weights"] == str(local)
+        assert local.exists()
+
+
+def _no_mlflow(*args, **kwargs):
+    raise RuntimeError("disabled in tests")
+
+
+def _hpo_ckpt(num_classes=2, value=0.9):
+    torch.manual_seed(0)
+    model = ResNet50(num_classes=num_classes, positional=False)
+    return {
+        "model": "resnet50", "encoding": "fcgr", "phase": "2020", "num_classes": num_classes,
+        "positional": False, "params": HP, "val_macro_f1": value, "state_dict": model.state_dict(),
+    }
+
+
+def _hpo_run_kwargs(data_dir, tmp_path):
+    hpo_dir = tmp_path / "hpo"
+    hpo_dir.mkdir()
+    (hpo_dir / "hpo_resnet50.json").write_text(json.dumps({"fcgr": {"value": 0.5, "params": HP}}))
+    return {
+        "models": ["resnet50"], "encodings": ["fcgr"], "data_dir": data_dir, "epochs": 1, "workers": 0,
+        "buffer_size": 10, "hpo_dir": hpo_dir, "reports_dir": tmp_path / "reports",
+        "weights_dir": tmp_path / "weights", "ckpt_dir": tmp_path / "ckpts",
+    }
+
+
+def test_run_starts_2020_from_hpo_weights(data_dir, tmp_path, monkeypatch, capsys):
+    ckpt_dir = tmp_path / "ckpts"
+    path = ckpt_dir / "hpo" / "resnet50_fcgr" / "best.pt"
+    path.parent.mkdir(parents=True)
+    torch.save(_hpo_ckpt(), path)
+
+    monkeypatch.setattr(continual.tracking, "configure", _no_mlflow)
+    monkeypatch.setattr(common, "chosen_beta", lambda encoding: 0.99)
+
+    result = continual.run(strategies=("finetune",), init_from_hpo=True, **_hpo_run_kwargs(data_dir, tmp_path))[0]
+    out = capsys.readouterr().out
+
+    assert "initialised from HPO best" in out
+    # 2020 was not trained: only 2021 runs an epoch
+    assert out.count("epoch 1/1") == 1
+    assert [h["num_classes"] for h in result["history"]] == [2, 3]
+    assert len(result["history"][0]["val_macro_f1"]) == 1
+
+
+def test_run_trains_2020_when_hpo_weights_missing(data_dir, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(continual.tracking, "configure", _no_mlflow)
+    monkeypatch.setattr(common, "chosen_beta", lambda encoding: 0.99)
+
+    continual.run(strategies=("finetune",), init_from_hpo=True, **_hpo_run_kwargs(data_dir, tmp_path))
+    out = capsys.readouterr().out
+
+    assert "initialised from HPO best" not in out
+    assert out.count("epoch 1/1") == 2  # 2020 and 2021 both trained
+
+
+def test_run_uploads_each_phase_and_final_to_hub_only(data_dir, tmp_path, monkeypatch):
+    saves, jsons = [], []
+
+    def fake_save(repo, path, obj, **kwargs):
+        saves.append((repo, path, kwargs))
+        return True
+
+    def fake_json(repo, path, obj, **kwargs):
+        jsons.append((repo, path))
+        return True
+
+    monkeypatch.setattr(continual.tracking, "configure", _no_mlflow)
+    monkeypatch.setattr(common, "chosen_beta", lambda encoding: 0.99)
+    monkeypatch.setattr(continual.hf_ckpt, "ensure_repo", lambda repo: None)
+    monkeypatch.setattr(continual.hf_ckpt, "load", lambda *a, **k: None)
+    monkeypatch.setattr(continual.hf_ckpt, "save", fake_save)
+    monkeypatch.setattr(continual.hf_ckpt, "save_json", fake_json)
+
+    result = continual.run(
+        strategies=("finetune",), hf_repo="fake/repo", init_from_hpo=False,
+        **_hpo_run_kwargs(data_dir, tmp_path),
+    )[0]
+
+    prefix = "continual/finetune/resnet50_fcgr"
+    by_path = {path: kwargs for _, path, kwargs in saves}
+    for phase in ("2020", "2021"):
+        assert f"{prefix}/{phase}.pt" in by_path
+        assert "local_dir" not in by_path[f"{prefix}/{phase}.pt"]
+    assert f"{prefix}/final.pt" in by_path
+    assert "local_dir" not in by_path[f"{prefix}/final.pt"]
+    # resumability mirrors stay local
+    assert f"{prefix}/stage.pt" in by_path
+    # resumability mirrors stay local
+    assert by_path[f"{prefix}/stage.pt"]["local_dir"] == tmp_path / "ckpts"
+    assert "continual/continual_finetune_resnet50_fcgr.json" in [p for _, p in jsons]
+    assert result["weights"] == f"fake/repo/{prefix}/final.pt"
+    # no local full-model copy when the Hub is enabled
+    assert not (tmp_path / "weights" / "continual_finetune_resnet50_fcgr.pt").exists()
+
+
+def test_load_hpo_weights_hf_then_local_fallback(tmp_path, monkeypatch):
+    ckpt = {"val_macro_f1": 0.8, "state_dict": {}}
+    monkeypatch.setattr(common.hf_ckpt, "load", lambda *a, **k: ckpt)
+    assert common.load_hpo_weights("resnet50", "fcgr", hf_repo="r", weights_dir=tmp_path) == ckpt
+
+    monkeypatch.setattr(common.hf_ckpt, "load", lambda *a, **k: None)
+    assert common.load_hpo_weights("resnet50", "fcgr", weights_dir=tmp_path) is None
+    torch.save({"val_macro_f1": 0.7, "state_dict": {}}, tmp_path / "resnet50_fcgr.pt")
+    assert common.load_hpo_weights("resnet50", "fcgr", weights_dir=tmp_path)["val_macro_f1"] == 0.7
+
+
+def test_load_hpo_weights_handles_hub_error(tmp_path, monkeypatch):
+    def boom(*args, **kwargs):
+        raise OSError("network down")
+
+    monkeypatch.setattr(common.hf_ckpt, "load", boom)
+    torch.save({"val_macro_f1": 0.6, "state_dict": {}}, tmp_path / "resnet50_fcgr.pt")
+    assert common.load_hpo_weights("resnet50", "fcgr", hf_repo="r", weights_dir=tmp_path)["val_macro_f1"] == 0.6
+
+
+
+def _two_model_kwargs(data_dir, tmp_path, tag="group"):
+    hpo_dir = tmp_path / f"hpo_{tag}"
+    hpo_dir.mkdir()
+    for name in ("resnet50", "coatnet0"):
+        (hpo_dir / f"hpo_{name}.json").write_text(json.dumps({"fcgr": {"value": 0.5, "params": HP}}))
+    return {
+        "models": ["resnet50", "coatnet0"], "encodings": ["fcgr"], "data_dir": data_dir,
+        "epochs": 2, "workers": 0, "buffer_size": 10, "hpo_dir": hpo_dir,
+        "reports_dir": tmp_path / f"reports_{tag}", "weights_dir": tmp_path / f"weights_{tag}",
+        "ckpt_dir": tmp_path / f"ckpts_{tag}", "init_from_hpo": False,
+    }
+
+
+def test_run_groups_models_of_one_encoding(data_dir, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(continual.tracking, "configure", _no_mlflow)
+    monkeypatch.setattr(common, "chosen_beta", lambda encoding: 0.99)
+
+    results = continual.run(strategies=("finetune",), **_two_model_kwargs(data_dir, tmp_path))
+    lines = capsys.readouterr().out.splitlines()
+
+    assert [r["model"] for r in results] == ["resnet50", "coatnet0"]  # original ordering kept
+    phase_lines = [i for i, line in enumerate(lines) if "] phase 2020:" in line]
+    first_epoch = min(i for i, line in enumerate(lines) if "epoch 1/2" in line)
+    assert len(phase_lines) == 2 and max(phase_lines) < first_epoch  # both trainers prepared first
+
+    order = []
+    for line in lines:
+        if "epoch 1/2" in line or "epoch 2/2" in line:
+            model = "resnet50" if "[finetune/resnet50/fcgr]" in line else "coatnet0"
+            order.append((model, 1 if "epoch 1/2" in line else 2))
+    # each phase: both models at epoch 1, then both at epoch 2
+    assert order == [("resnet50", 1), ("coatnet0", 1), ("resnet50", 2), ("coatnet0", 2)] * 2
+
+
+def test_grouped_results_have_same_structure_as_serial(data_dir, tmp_path, monkeypatch):
+    monkeypatch.setattr(continual.tracking, "configure", _no_mlflow)
+    monkeypatch.setattr(common, "chosen_beta", lambda encoding: 0.99)
+
+    grouped = continual.run(strategies=("finetune",), **_two_model_kwargs(data_dir, tmp_path, "both"))
+    serial = []
+    for name in ("resnet50", "coatnet0"):
+        kwargs = _two_model_kwargs(data_dir, tmp_path, name)
+        kwargs["models"] = [name]
+        serial.extend(continual.run(strategies=("finetune",), **kwargs))
+
+    # interleaving two trainers changes the global RNG draw order, so compare structure
+    for g, s in zip(grouped, serial):
+        assert g["model"] == s["model"]
+        assert [h["phase"] for h in g["history"]] == [h["phase"] for h in s["history"]]
+        assert [h["num_classes"] for h in g["history"]] == [h["num_classes"] for h in s["history"]]
+        assert [h["new_clades"] for h in g["history"]] == [h["new_clades"] for h in s["history"]]
+        assert [x["stage"] for x in g["stages"]] == [x["stage"] for x in s["stages"]]
