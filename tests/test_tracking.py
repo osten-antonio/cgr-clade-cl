@@ -4,7 +4,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from monitor.tracking import (  # noqa: E402
+from monitor import (  # noqa: E402
     artifact_root,
     configure,
     is_main_process,

@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import training.continual as continual  # noqa: E402
 from data import cb_weights, load_stage  # noqa: E402
 from model import ResNet50  # noqa: E402
+from training import common  # noqa: E402
 from training.common import load_grown  # noqa: E402
 from training.continual import arrival_labels, update_buffer  # noqa: E402
 
@@ -113,7 +114,7 @@ def test_run_finetune_and_replay_then_resume(data_dir, tmp_path, monkeypatch, ca
         raise RuntimeError("disabled in tests")
 
     monkeypatch.setattr(continual.tracking, "configure", no_mlflow)
-    monkeypatch.setattr(continual, "chosen_beta", lambda encoding: 0.99)
+    monkeypatch.setattr(common, "chosen_beta", lambda encoding: 0.99)
     kwargs = {
         "models": ["resnet50"], "encodings": ["fcgr"], "data_dir": data_dir, "epochs": 1, "workers": 0,
         "buffer_size": 10, "hpo_dir": hpo_dir, "reports_dir": tmp_path / "reports",

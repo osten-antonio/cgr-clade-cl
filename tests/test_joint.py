@@ -6,8 +6,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-import training.joint as joint  # noqa: E402
-from training.joint import chosen_beta, device_for, load_hpo, write_reports  # noqa: E402
+from training.common import chosen_beta, device_for, load_hpo  # noqa: E402
+from training.joint import write_reports  # noqa: E402
 
 HP = {
     "lr": 1e-4,
@@ -29,13 +29,12 @@ def test_load_hpo(tmp_path):
         load_hpo("vits", tmp_path)
 
 
-def test_chosen_beta(tmp_path, monkeypatch):
+def test_chosen_beta(tmp_path):
     path = tmp_path / "cb_tune.json"
     path.write_text(json.dumps({"fcgr": {"chosen": {"beta": 0.999}}}))
-    monkeypatch.setattr(joint, "CB", type("CB", (), {"out": path})())
 
-    assert chosen_beta("fcgr") == 0.999
-    assert chosen_beta("pfcgr") == 0.0
+    assert chosen_beta("fcgr", path=path) == 0.999
+    assert chosen_beta("pfcgr", path=path) == 0.0
 
 
 def test_device_for():

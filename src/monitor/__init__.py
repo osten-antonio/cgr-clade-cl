@@ -1,5 +1,6 @@
 """Monitoring helpers: shared training metrics, MLflow tracking, Optuna dashboard."""
 
+from . import tracking
 from .metrics import (
     StageTracker,
     classification_metrics,
@@ -29,6 +30,7 @@ __all__ = [
     "macro_f1",
     "normalize_postgres_url",
     "predict",
+    "tracking",
     "tracking_uri",
 ]
 

@@ -1,13 +1,17 @@
-"""Training pieces shared by the HPO and joint runs."""
+"""Training pieces shared by the HPO, joint and continual runs."""
+
+import json
+from pathlib import Path
 
 import numpy as np
 import torch
 from torch import nn
 
 import hf_ckpt
+from config import CB, JOINT
 from data import cb_weights, class_counts, make_loader
 from model import CoAtNet0, ConvNeXtT, ResNet50, SwinT, ViTS
-from monitor.metrics import evaluate
+from monitor import evaluate
 
 MODELS = {
     "resnet50": ResNet50,
@@ -16,6 +20,30 @@ MODELS = {
     "vits": ViTS,
     "convnextt": ConvNeXtT,
 }
+
+
+def chosen_beta(encoding, path=CB.out):
+    """CB beta frozen by the cb step (CB.out), or 0 for plain CE."""
+    path = Path(path)
+    if path.exists():
+        report = json.loads(path.read_text())
+        if encoding in report:
+            return report[encoding]["chosen"]["beta"]
+    return 0.0
+
+
+def load_hpo(model_name, hpo_dir=JOINT.hpo_dir):
+    """Winning params/value for one architecture from meta/hpo_{model}.json."""
+    path = Path(hpo_dir) / f"hpo_{model_name}.json"
+    report = json.loads(path.read_text())
+    if not isinstance(report, dict):
+        raise TypeError(f"{path}: expected a JSON object keyed by encoding")
+    return report
+
+
+def device_for(devices):
+    """First visible CUDA device, or CPU."""
+    return torch.device(f"cuda:{devices[0]}") if devices else torch.device("cpu")
 
 
 def checkpoint_matches(ckpt, identity):

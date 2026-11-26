@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import optuna
 from optuna_dashboard import run_server
 
-from tuning.hpo_tune import build_storage
+from tuning import build_storage
 
 
 def main():

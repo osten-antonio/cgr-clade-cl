@@ -29,10 +29,8 @@ from torch.utils.data import ConcatDataset
 import hf_ckpt
 from config import CONTINUAL, ENCODINGS
 from data import joint_dataset, label_index, load_stage, make_loader, phases
-from monitor import tracking
-from monitor.metrics import StageTracker
-from training.common import MODELS, train_eval
-from training.joint import chosen_beta, device_for, load_hpo
+from monitor import StageTracker, tracking
+from training import common
 
 STRATEGIES = ("finetune", "replay")
 
@@ -154,7 +152,7 @@ def run_job(job, client=None, experiment_id=None):
                 client.log_metric(run_id, "val.macro_f1", metrics["f1"], step=step)
                 client.log_metric(run_id, "lr", metrics["lr"], step=step)
 
-        f1s, model = train_eval(
+        f1s, model = common.train_eval(
             model_name, encoding, ConcatDataset(parts), parts, val_ds, len(labels), job["beta"], hp,
             seed=job["seed"], epochs=epochs, last_k=job["last_k"], workers=workers, device=job["device"],
             ckpt_every=job["ckpt_every"], resume_path=f"{prefix}/resume.pt", hf_repo=job["hf_repo"],
@@ -249,7 +247,7 @@ def run(
     if not phase_list:
         raise FileNotFoundError(f"no phase manifests in {Path(data_dir) / 'stages'}; run the split step first")
     model_names = (
-        tuple(m for m in MODELS if (Path(hpo_dir) / f"hpo_{m}.json").exists()) if models is None else tuple(models)
+        tuple(m for m in common.MODELS if (Path(hpo_dir) / f"hpo_{m}.json").exists()) if models is None else tuple(models)
     )
     encoding_names = tuple(ENCODINGS) if encodings is None else tuple(encodings)
 
@@ -267,7 +265,7 @@ def run(
         uri, experiment_id, client = None, None, None
     if torch.cuda.is_available() and devices is None:
         devices = tuple(range(torch.cuda.device_count()))
-    device = device_for(devices)
+    device = common.device_for(devices)
     print(
         f"device: {device}, strategies {list(strategies)}, models {list(model_names)}, "
         f"encodings {list(encoding_names)}, phases {phase_list}, {epochs} epochs/phase, MLflow {uri}",
@@ -277,11 +275,11 @@ def run(
     results = []
     for strategy in strategies:
         for model_name in model_names:
-            hpo = load_hpo(model_name, hpo_dir)
+            hpo = common.load_hpo(model_name, hpo_dir)
             for encoding in encoding_names:
                 job = {
                     "strategy": strategy, "model": model_name, "encoding": encoding,
-                    "hp": hpo[encoding]["params"], "beta": chosen_beta(encoding),
+                    "hp": hpo[encoding]["params"], "beta": common.chosen_beta(encoding),
                     "data_dir": Path(data_dir), "phases": tuple(phase_list), "epochs": int(epochs),
                     "last_k": max(1, int(last_k)), "buffer_size": int(buffer_size),
                     "subset_frac": float(subset_frac), "seed": int(seed), "workers": int(workers),
@@ -297,7 +295,7 @@ def run(
 def parse_args():
     parser = argparse.ArgumentParser(description="Continual training (fine-tuning / replay) with the winning HPO configs")
     parser.add_argument("--strategies", nargs="+", choices=STRATEGIES, default=list(CONTINUAL.strategies))
-    parser.add_argument("--models", nargs="+", choices=MODELS, help="architectures (default: every hpo_{model}.json)")
+    parser.add_argument("--models", nargs="+", choices=common.MODELS, help="architectures (default: every hpo_{model}.json)")
     parser.add_argument("--encodings", nargs="+", choices=ENCODINGS, help="encodings to train (default: both)")
     parser.add_argument("--data-dir", type=Path, default=Path("data"))
     parser.add_argument("--hpo-dir", type=Path, default=CONTINUAL.hpo_dir, help="directory with hpo_{model}.json")

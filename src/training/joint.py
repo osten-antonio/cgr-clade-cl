@@ -14,35 +14,10 @@ import torch
 from mlflow.tracking import MlflowClient
 
 import hf_ckpt
-from config import CB, ENCODINGS, JOINT, SEED
+from config import ENCODINGS, JOINT, SEED
 from data import joint_dataset, label_index, make_loader, phases
-from monitor import tracking
-from monitor.metrics import classification_metrics, predict
-from training.common import MODELS, Trainer
-
-
-def chosen_beta(encoding):
-    """CB beta frozen by the cb step (CB.out), or 0 for plain CE."""
-    path = CB.out
-    if path.exists():
-        report = json.loads(path.read_text())
-        if encoding in report:
-            return report[encoding]["chosen"]["beta"]
-    return 0.0
-
-
-def load_hpo(model_name, hpo_dir=JOINT.hpo_dir):
-    """Winning params/value for one architecture from meta/hpo_{model}.json."""
-    path = Path(hpo_dir) / f"hpo_{model_name}.json"
-    report = json.loads(path.read_text())
-    if not isinstance(report, dict):
-        raise TypeError(f"{path}: expected a JSON object keyed by encoding")
-    return report
-
-
-def device_for(devices):
-    """First visible CUDA device, or CPU."""
-    return torch.device(f"cuda:{devices[0]}") if devices else torch.device("cpu")
+from monitor import classification_metrics, predict, tracking
+from training import common
 
 
 def evaluate_split(model, job, parts):
@@ -199,14 +174,14 @@ def run(
         raise RuntimeError(f"no trainable clades across phases {phase_list}")
 
     model_names = (
-        tuple(m for m in MODELS if (Path(hpo_dir) / f"hpo_{m}.json").exists())
+        tuple(m for m in common.MODELS if (Path(hpo_dir) / f"hpo_{m}.json").exists())
         if models is None
         else tuple(models)
     )
     encoding_names = tuple(ENCODINGS) if encodings is None else tuple(encodings)
     jobs = []
     for model_name in model_names:
-        hpo = load_hpo(model_name, hpo_dir)
+        hpo = common.load_hpo(model_name, hpo_dir)
         for encoding in encoding_names:
             jobs.append(
                 {
@@ -214,7 +189,7 @@ def run(
                     "encoding": encoding,
                     "hp": hpo[encoding]["params"],
                     "hpo_value": hpo[encoding]["value"],
-                    "beta": chosen_beta(encoding),
+                    "beta": common.chosen_beta(encoding),
                 }
             )
 
@@ -232,7 +207,7 @@ def run(
         uri, experiment_id, client = None, None, None
     if torch.cuda.is_available() and devices is None:
         devices = tuple(range(torch.cuda.device_count()))
-    device = device_for(devices)
+    device = common.device_for(devices)
 
     for job in jobs:
         job.update(
@@ -294,7 +269,7 @@ def run(
                 job["run_id"] = run_info.info.run_id
                 for key, value in _params(job).items():
                     client.log_param(job["run_id"], key, value)
-            trainer = Trainer(
+            trainer = common.Trainer(
                 job["model"], encoding, train_ds, train_parts, val_ds, len(labels), job["beta"], job["hp"],
                 seed=job["seed"], epochs=job["epochs"], last_k=job["last_k"],
                 workers=job["workers"], device=device, ckpt_every=job["ckpt_every"],
@@ -360,7 +335,7 @@ def parse_args():
     parser = argparse.ArgumentParser(
         description="Joint training on all phases with the winning HPO configs"
     )
-    parser.add_argument("--models", nargs="+", choices=MODELS, help="architectures (default: every hpo_{model}.json)")
+    parser.add_argument("--models", nargs="+", choices=common.MODELS, help="architectures (default: every hpo_{model}.json)")
     parser.add_argument("--encodings", nargs="+", choices=ENCODINGS, help="encodings to train (default: both)")
     parser.add_argument("--data-dir", type=Path, default=Path("data"))
     parser.add_argument("--hpo-dir", type=Path, default=JOINT.hpo_dir, help="directory with hpo_{model}.json")

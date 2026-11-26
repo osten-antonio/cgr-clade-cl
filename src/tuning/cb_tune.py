@@ -26,8 +26,8 @@ from sklearn.metrics import f1_score
 from torch import nn
 
 from config import CB, SEED
-from data.dataset import cb_weights, class_counts, label_index, load_stage, make_loader
-from monitor.metrics import evaluate, predict
+from data import cb_weights, class_counts, label_index, load_stage, make_loader
+from monitor import evaluate, predict
 from tuning.toy_model import ToyCNN
 
 

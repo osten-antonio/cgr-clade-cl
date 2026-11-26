@@ -11,7 +11,6 @@ from scaling import scale_stages  # noqa: E402
 from splitting import split_stages  # noqa: E402
 from visualize import plot_stages  # noqa: E402
 
-
 DATASETS = {
     "open100k": ("https://data.nextstrain.org/files/ncov/open/100k", "metadata.tsv.xz", "sequences.fasta.xz"),
     "open": ("https://data.nextstrain.org/files/ncov/open", "metadata.tsv.zst", "sequences.fasta.zst"),
@@ -71,9 +70,18 @@ def parse_args():
     )
     parser.add_argument(
         "--mlflow-artifact-root",
-        help="artifact root for a new joint experiment, e.g. s3://bucket/prefix (default: MLFLOW_ARTIFACT_ROOT)",
+        help="artifact root for a new experiment, e.g. s3://bucket/prefix (default: MLFLOW_ARTIFACT_ROOT)",
     )
-    parser.add_argument("--mlflow-experiment", default=JOINT.mlflow_experiment, help="MLflow experiment for the joint step (finetune/replay log to CONTINUAL.mlflow_experiment)")
+    parser.add_argument(
+        "--mlflow-experiment",
+        default=JOINT.mlflow_experiment,
+        help="MLflow experiment for the joint step",
+    )
+    parser.add_argument(
+        "--continual-mlflow-experiment",
+        default=CONTINUAL.mlflow_experiment,
+        help="MLflow experiment for the finetune/replay steps",
+    )
     parser.add_argument("--plots", action="store_true", help="overview + per-genome PNGs (small runs only)")
     parser.add_argument("--plots-dir", type=Path, default=Path("docs/images/encodings"))
     return parser.parse_args()
@@ -153,6 +161,7 @@ def main():
                 hf_repo=args.hf_repo,
                 mlflow_uri=args.mlflow_uri,
                 mlflow_artifact_root=args.mlflow_artifact_root,
+                experiment=args.continual_mlflow_experiment,
             )
 
     # TODO(§4.6): feature retention via a linear probe on the frozen features after each phase.

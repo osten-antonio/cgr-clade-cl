@@ -3,7 +3,6 @@ Bayesian hyperparameter optimisation (Optuna TPE) per architecture x encoding.
 """
 
 import argparse
-import datetime
 import json
 import os
 import sys
@@ -11,21 +10,25 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import hf_ckpt
-import optuna
 import numpy as np
+import optuna
 import torch
 from optuna.pruners import MedianPruner
 from optuna.samplers import TPESampler
-from optuna.storages import RDBStorage, RetryHeartbeatStaleTrialCallback, fail_stale_trials
+from optuna.storages import (
+    RDBStorage,
+    RetryHeartbeatStaleTrialCallback,
+    fail_stale_trials,
+)
 from optuna.storages._rdb.models import TrialModel
 from optuna.storages._rdb.storage import _create_scoped_session
 from sqlalchemy import orm
 
+import hf_ckpt
 from config import CB, HPO, SEED
 from data import label_index, load_stage
-from monitor.tracking import normalize_postgres_url
-from training.common import MODELS, train_eval as train_eval_common
+from monitor import normalize_postgres_url
+from training import common
 
 
 def storage_url_str(storage_url=None):
@@ -79,16 +82,6 @@ def fail_orphaned_trials(study):
         print(f"  re-queued orphaned trial {trial.number} (no heartbeat since {trial.datetime_start})", flush=True)
 
 
-def chosen_beta(encoding):
-    """CB beta frozen by the cb step (CB.out), or 0 for plain CE."""
-    path = CB.out
-    if path.exists():
-        report = json.loads(path.read_text())
-        if encoding in report:
-            return report[encoding]["chosen"]["beta"]
-    return 0.0
-
-
 def train_eval(model_name, encoding, train_ds, val_ds, num_clades, beta, hp, seed, trial, hf_repo=None, ckpt_every=HPO.ckpt_every, ckpt_dir=None):
     """Train one trial's config; per-epoch pruning; returns (per-epoch val macro-F1s, model)."""
     def report(epoch, metrics):
@@ -98,7 +91,7 @@ def train_eval(model_name, encoding, train_ds, val_ds, num_clades, beta, hp, see
                 f"pruned at epoch {epoch}/{HPO.epochs} (val macro-F1 {metrics['f1']:.4f})"
             )
 
-    return train_eval_common(
+    return common.train_eval(
         model_name, encoding, train_ds, train_ds, val_ds, num_clades, beta, hp,
         seed=seed,
         epochs=HPO.epochs,
@@ -118,7 +111,7 @@ def train_eval(model_name, encoding, train_ds, val_ds, num_clades, beta, hp, see
 def tune_pair(model_name, encoding, data_dir, n_trials, storage_url=None, out_dir=HPO.out_dir, hf_repo=None, ckpt_every=HPO.ckpt_every):
     """Run (or resume) one (model, encoding) study; returns the winner's value and params."""
     print(f"[{model_name}/{encoding}] loading {HPO.phase} stage ...", flush=True)
-    beta = chosen_beta(encoding)
+    beta = common.chosen_beta(encoding)
     print(f"  CB beta {beta} (from {CB.out})" if beta else "  unweighted cross-entropy", flush=True)
     labels = label_index(data_dir, [HPO.phase])
     train_ds = load_stage(data_dir, HPO.phase, "train", encoding, labels, frac=HPO.subset_frac, seed=SEED)
@@ -237,7 +230,7 @@ def run(data_dir=Path("data"), models=None, encodings=None, trials=HPO.n_trials,
     hf_repo = hf_ckpt.resolve(hf_repo)
     if hf_repo:
         hf_ckpt.ensure_repo(hf_repo)
-    model_names = tuple(MODELS) if models is None else tuple(models)
+    model_names = tuple(common.MODELS) if models is None else tuple(models)
     encoding_names = HPO.encodings if encodings is None else tuple(encodings)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     url = storage_url_str(storage_url)
@@ -269,7 +262,7 @@ def run(data_dir=Path("data"), models=None, encodings=None, trials=HPO.n_trials,
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Optuna Bayesian HPO per architecture x encoding")
-    parser.add_argument("--models", nargs="+", choices=MODELS, default=None, help="architectures to tune (default: all)")
+    parser.add_argument("--models", nargs="+", choices=common.MODELS, default=None, help="architectures to tune (default: all)")
     parser.add_argument("--encodings", nargs="+", choices=HPO.encodings, default=None, help="encodings to tune (default: both)")
     parser.add_argument("--trials", type=int, default=HPO.n_trials, help="trials per (model, encoding) pair")
     parser.add_argument(

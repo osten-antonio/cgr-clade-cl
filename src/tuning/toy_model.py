@@ -1,5 +1,6 @@
 import torch
-import torch.nn as nn
+from torch import nn
+
 
 def conv_block(in_ch, out_ch):
     """Two rounds of Conv3x3 -> BatchNorm -> ReLU."""
@@ -50,7 +51,7 @@ if __name__ == "__main__":
     from pathlib import Path
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from data.demo_data import demo_batch
+    from data import demo_batch
 
     fcgr, pfcgr = demo_batch()
     for positional, x in ((False, fcgr), (True, pfcgr)):
