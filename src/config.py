@@ -77,6 +77,31 @@ class JointConfig:
     ckpt_dir: Path = META_DIR / "ckpts"
 
 
+@dataclass(frozen=True)
+class ContinualConfig:
+    """Continual training through the yearly phases (src/training/continual.py)."""
+
+    encodings: tuple[str, ...] = ENCODINGS
+    strategies: tuple[str, ...] = ("finetune", "replay")
+    epochs: int = EPOCHS  # per phase
+    last_k: int = LAST_K
+    seed: int = SEED
+    subset_frac: float = 1.0
+    # total replay images, split equally over the clades seen so far (iCaRL budget, §4.6);
+    # fixed in advance because it cannot be tuned on one stage
+    buffer_size: int = 2000
+    workers: int = WORKERS
+    ckpt_every: int = 5
+
+    mlflow_experiment: str = "continual"
+
+    hpo_dir: Path = META_DIR
+    reports_dir: Path = META_DIR / "continual"
+    weights_dir: Path = META_DIR / "weights"
+    ckpt_dir: Path = META_DIR / "ckpts"
+
+
 CB = CbTuneConfig()
 HPO = HpoConfig()
 JOINT = JointConfig()
+CONTINUAL = ContinualConfig()

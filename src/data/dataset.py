@@ -85,9 +85,10 @@ def cb_weights(counts, beta):
     training set the loss will see.
     """
     n = np.asarray(counts, dtype=np.float64)
-    effective = (1 - beta**n) / (1 - beta)
-    weights = (1 - beta) / effective
-    return weights / weights.mean()
+    present = n > 0  # absent classes (old clades in a fine-tuning stage) never appear as targets: weight 0
+    weights = np.zeros_like(n)
+    weights[present] = (1 - beta) / ((1 - beta ** n[present]) / (1 - beta))
+    return weights / weights[present].mean()
 
 
 def stratified_rows(labels, frac=1.0, per_clade=None, seed=0, min_per_clade=2):

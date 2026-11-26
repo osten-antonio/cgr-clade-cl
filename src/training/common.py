@@ -30,13 +30,31 @@ def checkpoint_matches(ckpt, identity):
     return stored == identity
 
 
+def load_grown(model, state):
+    """Load `state` into `model` whose classifier head may have more rows (new clades).
+
+    Equal-shape tensors are copied; tensors grown along dim 0 (head weight/bias) get
+    the old rows copied and keep their fresh init for the new rows.
+    """
+    target = model.state_dict()
+    for key, value in state.items():
+        current = target[key]
+        if value.shape == current.shape:
+            current.copy_(value)
+        elif value.shape[1:] == current.shape[1:] and value.shape[0] <= current.shape[0]:
+            current[: value.shape[0]].copy_(value)
+        else:
+            raise ValueError(f"{key}: cannot load {tuple(value.shape)} into {tuple(current.shape)}")
+    model.load_state_dict(target)
+
+
 class Trainer:
     """One model + its optimizer/loaders, usable from either training loop."""
 
     def __init__(
         self, model_name, encoding, train_ds, count_ds, val_ds, num_clades, beta, hp,
         *, seed, epochs, last_k, workers, device, ckpt_every, resume_path,
-        hf_repo=None, ckpt_dir=None, checkpoint=True, identity_extra=(),
+        hf_repo=None, ckpt_dir=None, checkpoint=True, identity_extra=(), init_state=None,
     ):
         self.model_name, self.encoding, self.hp = model_name, encoding, hp
         self.seed, self.epochs, self.last_k = seed, epochs, last_k
@@ -49,6 +67,8 @@ class Trainer:
         torch.manual_seed(seed)
         torch.cuda.manual_seed_all(seed)
         self.model = MODELS[model_name](num_classes=num_clades, positional=encoding == "pfcgr").to(device)
+        if init_state is not None:  # previous phase's weights; a matching resume checkpoint below still wins
+            load_grown(self.model, init_state)
 
         weights = torch.as_tensor(cb_weights(class_counts(count_ds, num_clades), beta), dtype=torch.float32)
         self.loss = nn.CrossEntropyLoss(weight=weights).to(device)
@@ -142,13 +162,15 @@ def train_eval(
     checkpoint=True,
     identity_extra=(),
     report=None,
+    init_state=None,
 ):
-    """Convenience single-model loop (used by HPO); returns (f1s, model)."""
+    """Convenience single-model loop (used by HPO and continual); returns (f1s, model)."""
     trainer = Trainer(
         model_name, encoding, train_ds, count_ds, val_ds, num_clades, beta, hp,
         seed=seed, epochs=epochs, last_k=last_k, workers=workers, device=device,
         ckpt_every=ckpt_every, resume_path=resume_path, hf_repo=hf_repo,
         ckpt_dir=ckpt_dir, checkpoint=checkpoint, identity_extra=identity_extra,
+        init_state=init_state,
     )
     for epoch in range(trainer.start_epoch, epochs + 1):
         total_loss, seen = 0.0, 0

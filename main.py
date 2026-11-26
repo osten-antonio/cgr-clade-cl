@@ -5,7 +5,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 
-from config import ENCODINGS, HPO, JOINT  # noqa: E402
+from config import CONTINUAL, ENCODINGS, HPO, JOINT  # noqa: E402
 from encode import discover_keys, encode_stages  # noqa: E402
 from scaling import scale_stages  # noqa: E402
 from splitting import split_stages  # noqa: E402
@@ -16,7 +16,7 @@ DATASETS = {
     "open100k": ("https://data.nextstrain.org/files/ncov/open/100k", "metadata.tsv.xz", "sequences.fasta.xz"),
     "open": ("https://data.nextstrain.org/files/ncov/open", "metadata.tsv.zst", "sequences.fasta.zst"),
 }
-STEPS = ("split", "encode", "scale", "cb", "hpo", "joint")
+STEPS = ("split", "encode", "scale", "cb", "hpo", "joint", "finetune", "replay")
 
 
 def fetch(dataset, data_dir):
@@ -43,8 +43,8 @@ def parse_args():
     parser.add_argument("--max-per-clade", type=int, help="cap every phase/clade/split, for small algorithm runs")
     parser.add_argument("--max-val-test", type=int, help="cap every phase/clade/val+test split, for small algorithm runs")
     parser.add_argument("--steps", nargs="+", choices=STEPS, default=list(STEPS))
-    parser.add_argument("--models", nargs="+", choices=("resnet50", "coatnet0", "swint", "vits", "convnextt"), help="architectures for the hpo/joint steps (default: all, or every hpo_{model}.json for joint)")
-    parser.add_argument("--encodings", nargs="+", choices=ENCODINGS, help="encodings for the hpo/joint steps (default: both)")
+    parser.add_argument("--models", nargs="+", choices=("resnet50", "coatnet0", "swint", "vits", "convnextt"), help="architectures for the hpo/joint/finetune/replay steps (default: all, or every hpo_{model}.json after hpo)")
+    parser.add_argument("--encodings", nargs="+", choices=ENCODINGS, help="encodings for the hpo/joint/finetune/replay steps (default: both)")
     parser.add_argument("--trials", type=int, default=HPO.n_trials, help="trials per (model, encoding) pair for the hpo step")
     parser.add_argument(
         "--storage-url",
@@ -58,21 +58,22 @@ def parse_args():
     )
     parser.add_argument("--ckpt-every", type=int, default=None, help="epochs between HF checkpoint uploads (hpo/joint)")
     parser.add_argument("--joint-epochs", type=int, default=JOINT.epochs, help="epochs per (model, encoding) for the joint step")
+    parser.add_argument("--continual-epochs", type=int, default=CONTINUAL.epochs, help="epochs per phase for the finetune/replay steps")
     parser.add_argument(
         "--devices",
         nargs="+",
         type=int,
-        help="CUDA device ids for the joint step; the first is used (default: first visible GPU)",
+        help="CUDA device ids for the joint/finetune/replay steps; the first is used (default: first visible GPU)",
     )
     parser.add_argument(
         "--mlflow-uri",
-        help="MLflow tracking URI for the joint step (default: MLFLOW_TRACKING_URI, DB_URL, or local)",
+        help="MLflow tracking URI for the joint/finetune/replay steps (default: MLFLOW_TRACKING_URI, DB_URL, or local)",
     )
     parser.add_argument(
         "--mlflow-artifact-root",
         help="artifact root for a new joint experiment, e.g. s3://bucket/prefix (default: MLFLOW_ARTIFACT_ROOT)",
     )
-    parser.add_argument("--mlflow-experiment", default=JOINT.mlflow_experiment, help="MLflow experiment for the joint step")
+    parser.add_argument("--mlflow-experiment", default=JOINT.mlflow_experiment, help="MLflow experiment for the joint step (finetune/replay log to CONTINUAL.mlflow_experiment)")
     parser.add_argument("--plots", action="store_true", help="overview + per-genome PNGs (small runs only)")
     parser.add_argument("--plots-dir", type=Path, default=Path("docs/images/encodings"))
     return parser.parse_args()
@@ -136,12 +137,25 @@ def main():
             experiment=args.mlflow_experiment,
         )
 
-    # TODO(§4.4/§4.6): per-phase fine-tuning lower bound and the continual runs: carry weights
-    #  across phases, extend the output layer for new clades, class-balanced random replay buffer
-    #  of real images (size fixed in advance).
+    for strategy in ("finetune", "replay"):  # independent runs: separate reports, checkpoints, MLflow runs
+        if strategy in args.steps:
+            print(f"[{strategy}] continual training through the yearly phases")
+            from training import run_continual_training
 
-    # TODO(§4.6): after each phase evaluate on the test splits of all phases so far (seen clades only):
-    #  average incremental macro-F1, forgetting, feature retention via linear probe, per-clade recall.
+            run_continual_training(
+                strategies=(strategy,),
+                models=args.models,
+                encodings=args.encodings,
+                data_dir=args.data_dir,
+                epochs=args.continual_epochs,
+                ckpt_every=args.ckpt_every or CONTINUAL.ckpt_every,
+                devices=args.devices,
+                hf_repo=args.hf_repo,
+                mlflow_uri=args.mlflow_uri,
+                mlflow_artifact_root=args.mlflow_artifact_root,
+            )
+
+    # TODO(§4.6): feature retention via a linear probe on the frozen features after each phase.
 
     # TODO(§4.7): Friedman + Nemenyi across architectures, per-architecture Wilcoxon FCGR vs PFCGR
     #  with Holm correction, McNemar or bootstrap CI on macro-F1, plus params/FLOPs/latency for RQ2.
