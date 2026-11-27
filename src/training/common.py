@@ -155,6 +155,7 @@ class Trainer:
 
     def step(self, x, y):
         """One mini-batch; returns the (unweighted) loss value."""
+        self.model.train()
         x, y = x.to(self.device, non_blocking=True), y.to(self.device, non_blocking=True)
         self.optimizer.zero_grad(set_to_none=True)
         batch_loss = self.loss(self.model(x), y)

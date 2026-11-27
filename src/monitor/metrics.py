@@ -8,14 +8,22 @@ from sklearn.metrics import f1_score, recall_score
 
 
 def predict(model, loader):
-    """Run `model` over `loader`; return (targets, predictions) as numpy arrays."""
+    """Run `model` over `loader`; return (targets, predictions) as numpy arrays.
+
+    Uses eval mode for the pass and restores the caller's mode afterwards, so a
+    mid-training evaluation cannot leave the model in eval mode.
+    """
+    was_training = model.training
     model.eval()
-    device = next(model.parameters()).device
-    preds, targets = [], []
-    with torch.no_grad():
-        for x, y in loader:
-            preds.append(model(x.to(device)).argmax(1).cpu())
-            targets.append(y)
+    try:
+        device = next(model.parameters()).device
+        preds, targets = [], []
+        with torch.no_grad():
+            for x, y in loader:
+                preds.append(model(x.to(device)).argmax(1).cpu())
+                targets.append(y)
+    finally:
+        model.train(was_training)
     if not preds:
         return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
     return torch.cat(targets).numpy(), torch.cat(preds).numpy()

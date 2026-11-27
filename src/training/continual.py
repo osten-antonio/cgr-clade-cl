@@ -412,7 +412,7 @@ def run(
         f"device: {device}, strategies {list(strategies)}, models {list(model_names)}, "
         f"encodings {list(encoding_names)}, phases {phase_list}, {epochs} epochs/phase, "
         f"{len(model_names)} models per encoding share one epoch loop, "
-        f"2020 init {'from HPO best (HF)' if init_from_hpo else 'from scratch'}, MLflow {uri}",
+        f"2020 init {'from HPO best (HF)' if init_from_hpo else 'from scratch'}",
         flush=True,
     )
 
