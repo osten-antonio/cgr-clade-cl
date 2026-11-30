@@ -2,10 +2,11 @@
 
 Like joint training, the models of one encoding stay resident together and share a
 single epoch loop per phase; only the classifier head is rebuilt between phases.
-Two independent strategies:
+Two independent strategies (plus EWC):
 
     finetune  train on the current phase only (lower bound)
     replay    current phase + a class-balanced random buffer of real earlier images
+    ewc       current phase + Online Elastic Weight Consolidation penalty on past weights
 
 After every phase the model is scored on the test splits of all phases so far,
 restricted to the clades seen so far (StageTracker: average incremental macro-F1,
@@ -24,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import mlflow
 import numpy as np
 import torch
+import torch.nn.functional as F
 from mlflow.tracking import MlflowClient
 from torch.utils.data import ConcatDataset
 
@@ -33,7 +35,7 @@ from data import joint_dataset, label_index, load_stage, make_loader, phases
 from monitor import StageTracker, evaluate, tracking
 from training import common
 
-STRATEGIES = ("finetune", "replay")
+STRATEGIES = ("finetune", "replay", "ewc")
 
 
 def arrival_labels(data_dir, phase_list):
@@ -80,6 +82,62 @@ def update_buffer(buffer, train_ds, size, num_seen, rng, seen):
     return [subset(s, np.sort(np.asarray(ix, dtype=np.int64))) for s, ix in pairs if ix]
 
 
+def compute_fisher(model, dataset, batch_size, workers, device):
+    """Diagonal Fisher Information Matrix on `dataset` using unweighted log-likelihood gradients."""
+    was_training = model.training
+    model.eval()
+    fisher = {n: torch.zeros_like(p, device="cpu") for n, p in model.named_parameters() if p.requires_grad}
+    total = 0
+    for x, y in make_loader(dataset, batch_size, workers=workers):
+        x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
+        model.zero_grad(set_to_none=True)
+        loss = F.cross_entropy(model(x), y)
+        loss.backward()
+        bs = len(y)
+        total += bs
+        for n, p in model.named_parameters():
+            if p.requires_grad and p.grad is not None:
+                fisher[n] += (p.grad.detach().cpu() ** 2) * bs
+    model.train(was_training)
+    denom = max(total, 1)
+    return {n: t / denom for n, t in fisher.items()}
+
+
+def update_fisher(old_fisher, new_fisher, gamma=1.0):
+    """Accumulate Online EWC Fisher across phases, zero-padding grown classifier head rows."""
+    if old_fisher is None:
+        return new_fisher
+    merged = {}
+    for n, new_t in new_fisher.items():
+        old_t = old_fisher[n]
+        if old_t.shape != new_t.shape:
+            if old_t.shape[1:] != new_t.shape[1:] or old_t.shape[0] > new_t.shape[0]:
+                raise ValueError(f"{n}: cannot merge Fisher {tuple(old_t.shape)} into {tuple(new_t.shape)}")
+            padded = torch.zeros_like(new_t)
+            padded[: old_t.shape[0]].copy_(old_t)
+            old_t = padded
+        merged[n] = gamma * old_t + new_t
+    return merged
+
+
+def make_ewc_loss(fisher, star, ewc_lambda, device):
+    """Build an EWC quadratic penalty closure anchored at `star` (handles grown head rows)."""
+    fisher_dev = {n: t.to(device) for n, t in fisher.items()}
+    star_dev = {n: t.to(device) for n, t in star.items()}
+
+    def penalty(model):
+        total = torch.zeros((), device=device)
+        for n, p in model.named_parameters():
+            if not p.requires_grad or n not in fisher_dev:
+                continue
+            f, s = fisher_dev[n], star_dev[n]
+            cur = p if p.shape == f.shape else p[: f.shape[0]]
+            total = total + (f * (cur - s).pow(2)).sum()
+        return 0.5 * ewc_lambda * total
+
+    return penalty
+
+
 def _mlflow_run(client, experiment_id, job, run_id):
     """Reuse the run of an interrupted job when the server still has it, else start a new one."""
     if client is None:
@@ -98,6 +156,7 @@ def _mlflow_run(client, experiment_id, job, run_id):
     params = {
         "strategy": job["strategy"], "model": job["model"], "encoding": job["encoding"],
         "epochs_per_phase": job["epochs"], "buffer_size": job["buffer_size"], "seed": job["seed"],
+        "ewc_lambda": job["ewc_lambda"], "ewc_gamma": job["ewc_gamma"],
         "beta": job["beta"], "subset_frac": job["subset_frac"], "phases": ",".join(job["phases"]),
         **{f"hp.{key}": value for key, value in job["hp"].items()},
     }
@@ -122,13 +181,16 @@ def prepare_job(job, client, experiment_id, labels_per_phase=None):
     hpo_value = float(hpo_ckpt["val_macro_f1"]) if hpo_ckpt and "val_macro_f1" in hpo_ckpt else None
     identity = (
         strategy, model_name, encoding, job["hp"], job["seed"], epochs, job["buffer_size"],
+        job["ewc_lambda"], job["ewc_gamma"],
         job["beta"], job["subset_frac"], tuple(phase_list), init_kind, hpo_value,
     )
 
     tracker, history, done, state, run_id = StageTracker(), [], -1, None, None
+    ewc_fisher, ewc_star = None, None
     saved = hf_ckpt.load(job["hf_repo"], f"{prefix}/stage.pt", local_dir=job["ckpt_dir"])
     if saved and saved["identity"] == identity:
         done, state, history, run_id = saved["stage"], saved["model_state"], saved["history"], saved["run_id"]
+        ewc_fisher, ewc_star = saved.get("ewc_fisher"), saved.get("ewc_star")
         tracker.updates, tracker.best_macro_f1 = saved["updates"], saved["best"]
         print(f"[{tag}] resuming after phase {phase_list[done]}", flush=True)
     run_id = _mlflow_run(client, experiment_id, job, run_id)
@@ -137,6 +199,7 @@ def prepare_job(job, client, experiment_id, labels_per_phase=None):
         "hpo_ckpt": hpo_ckpt, "identity": identity, "tracker": tracker, "history": history,
         "done": done, "state": state, "run_id": run_id,
         "rng": np.random.default_rng(job["seed"]), "buffer": [], "seen": {},
+        "ewc_fisher": ewc_fisher, "ewc_star": ewc_star,
     }
 
 
@@ -159,6 +222,8 @@ def finalize_job(ctx, labels_per_phase):
     result = {
         "strategy": strategy, "model": model_name, "encoding": encoding, "params": job["hp"], "beta": job["beta"],
         "epochs_per_phase": job["epochs"], "buffer_size": job["buffer_size"] if strategy == "replay" else 0,
+        "ewc_lambda": job["ewc_lambda"] if strategy == "ewc" else 0.0,
+        "ewc_gamma": job["ewc_gamma"] if strategy == "ewc" else 1.0,
         "seed": job["seed"], "phases": list(job["phases"]), "labels": labels_per_phase[-1],
         "history": ctx["history"], "stages": ctx["tracker"].updates, "weights": weights,
     }
@@ -249,6 +314,11 @@ def run_group(group, client=None, experiment_id=None):
                         client.log_metric(ctx["run_id"], "lr", metrics["lr"], step=step)
 
                 parts = [train_t, *ctx["buffer"]]
+                extra_loss_fn = (
+                    make_ewc_loss(ctx["ewc_fisher"], ctx["ewc_star"], job["ewc_lambda"], job["device"])
+                    if strategy == "ewc" and ctx["ewc_fisher"] is not None
+                    else None
+                )
                 trainer = common.Trainer(
                     job["model"], encoding, ConcatDataset(parts), parts, val_ds, len(labels), job["beta"], hp,
                     seed=job["seed"], epochs=epochs, last_k=job["last_k"], workers=workers, device=job["device"],
@@ -256,6 +326,7 @@ def run_group(group, client=None, experiment_id=None):
                     hf_repo=job["hf_repo"], ckpt_dir=job["ckpt_dir"],
                     identity_extra=ctx["identity"][:1] + (phase,) + ctx["identity"][5:],
                     init_state=ctx["state"],
+                    extra_loss_fn=extra_loss_fn,
                 )
                 model = trainer.model
                 f1s = trainer.f1s
@@ -308,6 +379,12 @@ def run_group(group, client=None, experiment_id=None):
                 ctx["buffer"] = update_buffer(
                     ctx["buffer"], train_t, job["buffer_size"], len(labels), ctx["rng"], ctx["seen"]
                 )
+            elif strategy == "ewc":
+                new_fisher = compute_fisher(model, train_t, hp["batch_size"], job["workers"], job["device"])
+                ctx["ewc_fisher"] = update_fisher(ctx["ewc_fisher"], new_fisher, gamma=job["ewc_gamma"])
+                ctx["ewc_star"] = {
+                    n: p.detach().cpu().clone() for n, p in model.named_parameters() if p.requires_grad
+                }
             ctx["state"] = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
             del model, loaders
             ctx["model"] = None
@@ -318,6 +395,7 @@ def run_group(group, client=None, experiment_id=None):
                     "identity": ctx["identity"], "stage": t, "model_state": ctx["state"],
                     "history": ctx["history"], "updates": tracker.updates,
                     "best": tracker.best_macro_f1, "run_id": ctx["run_id"],
+                    "ewc_fisher": ctx["ewc_fisher"], "ewc_star": ctx["ewc_star"],
                 },
                 local_dir=job["ckpt_dir"],
             )
@@ -349,6 +427,8 @@ def run(
     epochs=CONTINUAL.epochs,
     last_k=CONTINUAL.last_k,
     buffer_size=CONTINUAL.buffer_size,
+    ewc_lambda=CONTINUAL.ewc_lambda,
+    ewc_gamma=CONTINUAL.ewc_gamma,
     subset_frac=CONTINUAL.subset_frac,
     seed=CONTINUAL.seed,
     workers=CONTINUAL.workers,
@@ -401,6 +481,7 @@ def run(
                         "hp": hpo[encoding]["params"], "beta": common.chosen_beta(encoding),
                         "data_dir": Path(data_dir), "phases": tuple(phase_list), "epochs": int(epochs),
                         "last_k": max(1, int(last_k)), "buffer_size": int(buffer_size),
+                        "ewc_lambda": float(ewc_lambda), "ewc_gamma": float(ewc_gamma),
                         "subset_frac": float(subset_frac), "seed": int(seed), "workers": int(workers),
                         "ckpt_every": max(1, int(ckpt_every)), "device": device, "hf_repo": hf_repo,
                         "init_from_hpo": bool(init_from_hpo),
@@ -446,6 +527,8 @@ def parse_args():
     parser.add_argument("--ckpt-dir", type=Path, default=CONTINUAL.ckpt_dir, help="local mirror of HF checkpoints")
     parser.add_argument("--epochs", type=int, default=CONTINUAL.epochs, help="epochs per phase")
     parser.add_argument("--buffer-size", type=int, default=CONTINUAL.buffer_size, help="replay images in total")
+    parser.add_argument("--ewc-lambda", type=float, default=CONTINUAL.ewc_lambda, help="EWC regularization strength")
+    parser.add_argument("--ewc-gamma", type=float, default=CONTINUAL.ewc_gamma, help="Online EWC Fisher decay factor")
     parser.add_argument("--subset-frac", type=float, default=CONTINUAL.subset_frac)
     parser.add_argument("--seed", type=int, default=CONTINUAL.seed)
     parser.add_argument("--workers", type=int, default=CONTINUAL.workers, help="DataLoader workers")

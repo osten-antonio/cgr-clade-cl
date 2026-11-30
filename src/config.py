@@ -82,7 +82,7 @@ class ContinualConfig:
     """Continual training through the yearly phases (src/training/continual.py)."""
 
     encodings: tuple[str, ...] = ENCODINGS
-    strategies: tuple[str, ...] = ("finetune", "replay")
+    strategies: tuple[str, ...] = ("finetune", "replay", "ewc")
     epochs: int = EPOCHS  # per phase
     last_k: int = LAST_K
     seed: int = SEED
@@ -90,6 +90,8 @@ class ContinualConfig:
     # total replay images, split equally over the clades seen so far (iCaRL budget, §4.6);
     # fixed in advance because it cannot be tuned on one stage
     buffer_size: int = 2000
+    ewc_lambda: float = 1000.0
+    ewc_gamma: float = 1.0  # Online EWC decay (1.0 = cumulative Fisher)
     workers: int = WORKERS
     ckpt_every: int = 5
     # start phase 2020 from the HPO-winning weights instead of retraining it

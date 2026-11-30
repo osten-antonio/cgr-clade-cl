@@ -14,7 +14,7 @@ from data import cb_weights, load_stage  # noqa: E402
 from model import ResNet50  # noqa: E402
 from training import common  # noqa: E402
 from training.common import load_grown  # noqa: E402
-from training.continual import arrival_labels, update_buffer  # noqa: E402
+from training.continual import arrival_labels, compute_fisher, make_ewc_loss, update_buffer, update_fisher  # noqa: E402
 
 # phase -> clades; B continues, C enters in 2021, A disappears
 PHASES = {"2020": ("A", "B"), "2021": ("B", "C")}
@@ -315,3 +315,63 @@ def test_grouped_results_have_same_structure_as_serial(data_dir, tmp_path, monke
         assert [h["num_classes"] for h in g["history"]] == [h["num_classes"] for h in s["history"]]
         assert [h["new_clades"] for h in g["history"]] == [h["new_clades"] for h in s["history"]]
         assert [x["stage"] for x in g["stages"]] == [x["stage"] for x in s["stages"]]
+
+
+def test_ewc_fisher_and_grown_head_penalty(data_dir):
+    first, second = arrival_labels(data_dir, ["2020", "2021"])
+    train_2020 = load_stage(data_dir, "2020", "train", "fcgr", first)
+    train_2021 = load_stage(data_dir, "2021", "train", "fcgr", second)
+
+    torch.manual_seed(0)
+    m1 = ResNet50(num_classes=2, positional=False)
+    f1 = compute_fisher(m1, train_2020, batch_size=16, workers=0, device=torch.device("cpu"))
+    assert all(torch.all(t >= 0) and torch.all(torch.isfinite(t)) for t in f1.values())
+    star = {n: p.detach().clone() for n, p in m1.named_parameters() if p.requires_grad}
+
+    m2 = ResNet50(num_classes=3, positional=False)
+    load_grown(m2, m1.state_dict())
+    penalty = make_ewc_loss(f1, star, ewc_lambda=100.0, device=torch.device("cpu"))
+    assert float(penalty(m2)) == pytest.approx(0.0)
+
+    with torch.no_grad():
+        m2.model.fc.weight[2].add_(10.0)
+    assert float(penalty(m2)) == pytest.approx(0.0)  # newly added head row is unconstrained
+
+    with torch.no_grad():
+        m2.model.fc.weight[0].add_(1.0)
+    assert float(penalty(m2)) > 0.0
+
+    f2 = compute_fisher(m2, train_2021, batch_size=16, workers=0, device=torch.device("cpu"))
+    merged = update_fisher(f1, f2, gamma=0.5)
+    assert merged["model.fc.weight"].shape == (3, f1["model.fc.weight"].shape[1])
+    assert torch.allclose(merged["model.fc.weight"][2], f2["model.fc.weight"][2])
+
+
+def test_run_ewc_and_resume(data_dir, tmp_path, monkeypatch, capsys):
+    hpo_dir = tmp_path / "hpo"
+    hpo_dir.mkdir()
+    (hpo_dir / "hpo_resnet50.json").write_text(json.dumps({"fcgr": {"value": 0.5, "params": HP}}))
+
+    monkeypatch.setattr(continual.tracking, "configure", _no_mlflow)
+    monkeypatch.setattr(common, "chosen_beta", lambda encoding: 0.99)
+    kwargs = {
+        "models": ["resnet50"], "encodings": ["fcgr"], "data_dir": data_dir, "epochs": 1, "workers": 0,
+        "ewc_lambda": 500.0, "ewc_gamma": 0.9, "hpo_dir": hpo_dir,
+        "reports_dir": tmp_path / "reports", "weights_dir": tmp_path / "weights", "ckpt_dir": tmp_path / "ckpts",
+    }
+
+    first = continual.run(strategies=("ewc",), **kwargs)
+    assert len(first) == 1
+    res = first[0]
+    assert res["strategy"] == "ewc"
+    assert res["ewc_lambda"] == 500.0
+    assert res["ewc_gamma"] == 0.9
+    assert [h["num_classes"] for h in res["history"]] == [2, 3]
+    assert [s["stage"] for s in res["stages"]] == ["2020", "2021"]
+
+    capsys.readouterr()
+    again = continual.run(strategies=("ewc",), **kwargs)
+    out = capsys.readouterr().out
+    assert "resuming after phase 2021" in out
+    assert "epoch 1/1" not in out
+    assert again[0]["stages"] == res["stages"]
