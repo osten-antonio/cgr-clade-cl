@@ -375,3 +375,41 @@ def test_run_ewc_and_resume(data_dir, tmp_path, monkeypatch, capsys):
     assert "resuming after phase 2021" in out
     assert "epoch 1/1" not in out
     assert again[0]["stages"] == res["stages"]
+
+
+def test_compute_fisher_scale_independent_of_batch_size():
+    torch.manual_seed(0)
+    x = torch.randn(512, 16)
+    w = torch.randn(16, 4)
+    y = (x @ w + 0.5 * torch.randn(512, 4)).argmax(1)
+    model = torch.nn.Sequential(torch.nn.Linear(16, 32), torch.nn.ReLU(), torch.nn.Linear(32, 4))
+    opt = torch.optim.Adam(model.parameters(), lr=1e-2)
+    for _ in range(150):
+        opt.zero_grad()
+        torch.nn.functional.cross_entropy(model(x), y).backward()
+        opt.step()
+
+    ds = torch.utils.data.TensorDataset(x, y)
+
+    def mean_fisher(bs):
+        f = compute_fisher(model, ds, batch_size=bs, workers=0, device=torch.device("cpu"), seed=0)
+        return float(sum(t.mean().item() for t in f.values()))
+
+    f1 = mean_fisher(1)
+    f32 = mean_fisher(32)
+    assert f1 > 0.0
+    assert 0.5 * f1 <= f32 <= 2.0 * f1
+
+
+def test_main_exposes_ewc_step(monkeypatch):
+    root = str(Path(__file__).resolve().parents[1])
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    import main  # noqa: E402
+
+    assert "ewc" in main.STEPS
+    monkeypatch.setattr(sys, "argv", ["main.py", "--steps", "ewc", "--ewc-lambda", "500", "--ewc-gamma", "0.9"])
+    args = main.parse_args()
+    assert args.steps == ["ewc"]
+    assert args.ewc_lambda == 500.0
+    assert args.ewc_gamma == 0.9

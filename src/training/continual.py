@@ -82,22 +82,26 @@ def update_buffer(buffer, train_ds, size, num_seen, rng, seen):
     return [subset(s, np.sort(np.asarray(ix, dtype=np.int64))) for s, ix in pairs if ix]
 
 
-def compute_fisher(model, dataset, batch_size, workers, device):
-    """Diagonal Fisher Information Matrix on `dataset` using unweighted log-likelihood gradients."""
+def compute_fisher(model, dataset, batch_size, workers, device, seed=0):
+    """Diagonal empirical Fisher Information Matrix on `dataset` using unweighted log-likelihood gradients.
+
+    Uses `reduction="sum"` over shuffled mini-batches (and divides by total samples) so the
+    estimate's scale stays independent of `batch_size` at convergence rather than shrinking
+    by `1 / batch_size`.
+    """
     was_training = model.training
     model.eval()
     fisher = {n: torch.zeros_like(p, device="cpu") for n, p in model.named_parameters() if p.requires_grad}
     total = 0
-    for x, y in make_loader(dataset, batch_size, workers=workers):
+    for x, y in make_loader(dataset, batch_size, shuffle=True, workers=workers, seed=seed):
         x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
         model.zero_grad(set_to_none=True)
-        loss = F.cross_entropy(model(x), y)
+        loss = F.cross_entropy(model(x), y, reduction="sum")
         loss.backward()
-        bs = len(y)
-        total += bs
+        total += len(y)
         for n, p in model.named_parameters():
             if p.requires_grad and p.grad is not None:
-                fisher[n] += (p.grad.detach().cpu() ** 2) * bs
+                fisher[n] += p.grad.detach().cpu() ** 2
     model.train(was_training)
     denom = max(total, 1)
     return {n: t / denom for n, t in fisher.items()}
@@ -380,7 +384,9 @@ def run_group(group, client=None, experiment_id=None):
                     ctx["buffer"], train_t, job["buffer_size"], len(labels), ctx["rng"], ctx["seen"]
                 )
             elif strategy == "ewc":
-                new_fisher = compute_fisher(model, train_t, hp["batch_size"], job["workers"], job["device"])
+                new_fisher = compute_fisher(
+                    model, train_t, hp["batch_size"], job["workers"], job["device"], seed=job["seed"] + t
+                )
                 ctx["ewc_fisher"] = update_fisher(ctx["ewc_fisher"], new_fisher, gamma=job["ewc_gamma"])
                 ctx["ewc_star"] = {
                     n: p.detach().cpu().clone() for n, p in model.named_parameters() if p.requires_grad
@@ -516,7 +522,7 @@ def run(
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Continual training (fine-tuning / replay) with the winning HPO configs")
+    parser = argparse.ArgumentParser(description="Continual training (fine-tuning / replay / EWC) with the winning HPO configs")
     parser.add_argument("--strategies", nargs="+", choices=STRATEGIES, default=list(CONTINUAL.strategies))
     parser.add_argument("--models", nargs="+", choices=common.MODELS, help="architectures (default: every hpo_{model}.json)")
     parser.add_argument("--encodings", nargs="+", choices=ENCODINGS, help="encodings to train (default: both)")
