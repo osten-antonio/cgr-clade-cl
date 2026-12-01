@@ -46,6 +46,55 @@ class ToyCNN(nn.Module):
         return self.head(self.features(x))
 
 
+class ToyViT(nn.Module):
+    """Small reference attention model for tuning (ViT inductive bias, no conv/pooling)."""
+
+    def __init__(
+        self,
+        num_clades,
+        positional=False,
+        in_ch=None,
+        image_size=64,
+        patch_size=8,
+        dim=128,
+        depth=4,
+        heads=4,
+        mlp_dim=512,
+    ):
+        super().__init__()
+        if in_ch is None:
+            in_ch = 5 if positional else 1
+        if image_size % patch_size != 0:
+            raise ValueError(f"image_size ({image_size}) must be divisible by patch_size ({patch_size})")
+        num_patches = (image_size // patch_size) ** 2
+        self.patch_size = patch_size
+        self.patch_embed = nn.Linear(in_ch * patch_size * patch_size, dim)
+        self.pos_embed = nn.Parameter(torch.randn(1, num_patches, dim) * 0.02)
+        layer = nn.TransformerEncoderLayer(
+            d_model=dim,
+            nhead=heads,
+            dim_feedforward=mlp_dim,
+            dropout=0.0,
+            activation="gelu",
+            batch_first=True,
+            norm_first=True,
+        )
+        self.encoder = nn.TransformerEncoder(layer, num_layers=depth, enable_nested_tensor=False)
+        self.norm = nn.LayerNorm(dim)
+        self.head = nn.Linear(dim, num_clades)
+
+    def forward(self, x):
+        b, c, h, w = x.shape
+        p = self.patch_size
+        tokens = x.reshape(b, c, h // p, p, w // p, p).permute(0, 2, 4, 1, 3, 5).reshape(b, -1, c * p * p)
+        tokens = self.patch_embed(tokens) + self.pos_embed
+        tokens = self.norm(self.encoder(tokens)).mean(dim=1)
+        return self.head(tokens)
+
+
+TOY_MODELS = {"cnn": ToyCNN, "vit": ToyViT}
+
+
 if __name__ == "__main__":
     import sys
     from pathlib import Path
@@ -54,9 +103,10 @@ if __name__ == "__main__":
     from data import demo_batch
 
     fcgr, pfcgr = demo_batch()
-    for positional, x in ((False, fcgr), (True, pfcgr)):
-        m = ToyCNN(num_clades=10, positional=positional)
-        with torch.no_grad():
-            out = m(x)
-        params = sum(p.numel() for p in m.parameters() if p.requires_grad)
-        print(f"positional={positional}: in {tuple(x.shape)} -> out {tuple(out.shape)}, {params:,} params")
+    for name, cls in TOY_MODELS.items():
+        for positional, x in ((False, fcgr), (True, pfcgr)):
+            m = cls(num_clades=10, positional=positional)
+            with torch.no_grad():
+                out = m(x)
+            params = sum(p.numel() for p in m.parameters() if p.requires_grad)
+            print(f"{name} positional={positional}: in {tuple(x.shape)} -> out {tuple(out.shape)}, {params:,} params")

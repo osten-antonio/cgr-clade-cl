@@ -105,7 +105,26 @@ class ContinualConfig:
     ckpt_dir: Path = META_DIR / "ckpts"
 
 
+@dataclass(frozen=True)
+class EwcTuneConfig:
+    """EWC lambda grid search across continual phases (src/tuning/ewc_tune.py)."""
+
+    encodings: tuple[str, ...] = ENCODINGS
+    lambdas: tuple[float, ...] = (0.0, 10.0, 100.0, 500.0, 1000.0, 5000.0, 10000.0)
+    gamma: float = 1.0
+    seeds: tuple[int, ...] = (SEED, SEED + 1)
+    epochs: int = 10
+    last_k: int = LAST_K
+
+    batch_size: int = 256
+    lr: float = 3e-4
+    subset_frac: float = 0.1
+    workers: int = WORKERS
+    out: Path = META_DIR / "ewc_tune.json"
+
+
 CB = CbTuneConfig()
 HPO = HpoConfig()
 JOINT = JointConfig()
 CONTINUAL = ContinualConfig()
+EWC_TUNE = EwcTuneConfig()

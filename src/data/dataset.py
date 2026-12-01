@@ -167,6 +167,24 @@ def make_loader(dataset, batch_size, shuffle=False, workers=4, seed=0, persisten
     )
 
 
+class TensorBatchLoader:
+    """Minimal batch iterator over preloaded tensors (compatible with evaluate/predict/StageTracker)."""
+
+    def __init__(self, x, y, batch_size):
+        self.x, self.y, self.batch_size = x, y, batch_size
+
+    def __iter__(self):
+        for i in range(0, len(self.y), self.batch_size):
+            yield self.x[i : i + self.batch_size], self.y[i : i + self.batch_size]
+
+
+def to_tensors(ds, device="cpu"):
+    """Materialize a CladeDataset's memmapped rows and labels into contiguous tensors."""
+    x = torch.from_numpy(np.ascontiguousarray(ds.stage.array[ds.rows])).to(device)
+    y = torch.from_numpy(np.ascontiguousarray(ds.y)).long().to(device)
+    return x, y
+
+
 def joint_dataset(data_dir, encoding, split, labels, phase_list=None, **kwargs):
     """All phases (default) of one encoding as a single ConcatDataset, for joint training."""
     from torch.utils.data import ConcatDataset

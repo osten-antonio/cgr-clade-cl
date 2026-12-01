@@ -1,6 +1,7 @@
 from .cb_tune import run
+from .ewc_tune import run as run_ewc_tune
 from .hpo_tune import build_storage
 from .hpo_tune import run as run_hpo
-from .toy_model import ToyCNN
+from .toy_model import TOY_MODELS, ToyCNN, ToyViT
 
-__all__ = ["ToyCNN", "build_storage", "run", "run_hpo"]
+__all__ = ["TOY_MODELS", "ToyCNN", "ToyViT", "build_storage", "run", "run_ewc_tune", "run_hpo"]
