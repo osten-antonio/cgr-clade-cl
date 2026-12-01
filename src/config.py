@@ -90,7 +90,7 @@ class ContinualConfig:
     # total replay images, split equally over the clades seen so far (iCaRL budget, §4.6);
     # fixed in advance because it cannot be tuned on one stage
     buffer_size: int = 2000
-    ewc_lambda: float = 1000.0
+    ewc_lambda: float = 5000.0
     ewc_gamma: float = 1.0  # Online EWC decay (1.0 = cumulative Fisher)
     workers: int = WORKERS
     ckpt_every: int = 5
