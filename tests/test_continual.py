@@ -14,7 +14,7 @@ from data import cb_weights, load_stage  # noqa: E402
 from model import ResNet50  # noqa: E402
 from training import common  # noqa: E402
 from training.common import load_grown  # noqa: E402
-from training.continual import arrival_labels, compute_fisher, make_ewc_loss, update_buffer, update_fisher  # noqa: E402
+from training.continual import arrival_labels, compute_fisher, make_ewc_loss, make_lwf_loss, update_buffer, update_fisher  # noqa: E402
 
 # phase -> clades; B continues, C enters in 2021, A disappears
 PHASES = {"2020": ("A", "B"), "2021": ("B", "C")}
@@ -413,3 +413,80 @@ def test_main_exposes_ewc_step(monkeypatch):
     assert args.steps == ["ewc"]
     assert args.ewc_lambda == 500.0
     assert args.ewc_gamma == 0.9
+
+
+def test_lwf_distillation_loss_properties():
+    torch.manual_seed(0)
+    m1 = ResNet50(num_classes=2, positional=False)
+    m2 = ResNet50(num_classes=3, positional=False)
+    load_grown(m2, m1.state_dict())
+    m2.eval()
+
+    x = torch.randn(4, 1, 64, 64)
+    y = torch.tensor([1, 2, 1, 2])
+    distill = make_lwf_loss(
+        "resnet50", "fcgr", m1.state_dict(), n_old=2, lwf_lambda=2.0, lwf_temp=2.0, device=torch.device("cpu")
+    )
+    assert float(distill(m2(x), x, y).detach()) == pytest.approx(0.0, abs=1e-6)
+
+    with torch.no_grad():
+        m2.model.fc.weight[2].add_(10.0)
+    assert float(distill(m2(x), x, y).detach()) == pytest.approx(0.0, abs=1e-6)
+
+    cb_distill = make_lwf_loss(
+        "resnet50", "fcgr", m1.state_dict(), n_old=2, lwf_lambda=2.0, lwf_temp=2.0,
+        device=torch.device("cpu"), cb_sample_weights=[0.0, 0.5, 1.5],
+    )
+    assert float(cb_distill(m2(x), x, y).detach()) == pytest.approx(0.0, abs=1e-6)
+
+    with torch.no_grad():
+        m2.model.fc.weight[0].add_(1.0)
+    m2.zero_grad(set_to_none=True)
+    loss = distill(m2(x), x, y)
+    assert float(loss.detach()) > 0.0
+    loss.backward()
+    assert m2.model.fc.weight.grad[:2].abs().sum() > 0.0
+    assert m2.model.fc.weight.grad[2].abs().sum() == 0.0
+    assert float(cb_distill(m2(x), x, y).detach()) > 0.0
+
+
+def test_run_lwf_and_resume(data_dir, tmp_path, monkeypatch, capsys):
+    hpo_dir = tmp_path / "hpo"
+    hpo_dir.mkdir()
+    (hpo_dir / "hpo_resnet50.json").write_text(json.dumps({"fcgr": {"value": 0.5, "params": HP}}))
+
+    monkeypatch.setattr(continual.tracking, "configure", _no_mlflow)
+    monkeypatch.setattr(common, "chosen_beta", lambda encoding: 0.99)
+    kwargs = {
+        "models": ["resnet50"], "encodings": ["fcgr"], "data_dir": data_dir, "epochs": 1, "workers": 0,
+        "lwf_lambda": 1.5, "lwf_temp": 2.0, "hpo_dir": hpo_dir,
+        "reports_dir": tmp_path / "reports", "weights_dir": tmp_path / "weights", "ckpt_dir": tmp_path / "ckpts",
+    }
+
+    first = continual.run(strategies=("lwf",), **kwargs)
+    assert len(first) == 1
+    res = first[0]
+    assert res["strategy"] == "lwf"
+    assert res["lwf_lambda"] == 1.5
+    assert res["lwf_temp"] == 2.0
+    assert [h["num_classes"] for h in res["history"]] == [2, 3]
+    assert [s["stage"] for s in res["stages"]] == ["2020", "2021"]
+
+    capsys.readouterr()
+    again = continual.run(strategies=("lwf",), **kwargs)
+    out = capsys.readouterr().out
+    assert "resuming after phase 2021" in out
+    assert "epoch 1/1" not in out
+    assert again[0]["stages"] == res["stages"]
+
+
+def test_main_exposes_lwf_step(monkeypatch):
+    root = str(Path(__file__).resolve().parents[1])
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    import main  # noqa: E402
+
+    assert "lwf" in main.STEPS
+    monkeypatch.setattr(sys, "argv", ["main.py", "--steps", "lwf"])
+    args = main.parse_args()
+    assert args.steps == ["lwf"]

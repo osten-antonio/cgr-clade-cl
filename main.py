@@ -42,8 +42,8 @@ def parse_args():
     parser.add_argument("--max-per-clade", type=int, help="cap every phase/clade/split, for small algorithm runs")
     parser.add_argument("--max-val-test", type=int, help="cap every phase/clade/val+test split, for small algorithm runs")
     parser.add_argument("--steps", nargs="+", choices=STEPS, default=list(STEPS))
-    parser.add_argument("--models", nargs="+", choices=("resnet50", "coatnet0", "swint", "vits", "convnextt"), help="architectures for the hpo/joint/finetune/replay/ewc steps (default: all, or every hpo_{model}.json after hpo)")
-    parser.add_argument("--encodings", nargs="+", choices=ENCODINGS, help="encodings for the hpo/joint/finetune/replay/ewc steps (default: both)")
+    parser.add_argument("--models", nargs="+", choices=("resnet50", "coatnet0", "swint", "vits", "convnextt"), help="architectures for the hpo/joint/finetune/replay/ewc/lwf steps (default: all, or every hpo_{model}.json after hpo)")
+    parser.add_argument("--encodings", nargs="+", choices=ENCODINGS, help="encodings for the hpo/joint/finetune/replay/ewc/lwf steps (default: both)")
     parser.add_argument("--trials", type=int, default=HPO.n_trials, help="trials per (model, encoding) pair for the hpo step")
     parser.add_argument(
         "--storage-url",
@@ -57,16 +57,16 @@ def parse_args():
     )
     parser.add_argument("--ckpt-every", type=int, default=None, help="epochs between HF checkpoint uploads (hpo/joint)")
     parser.add_argument("--joint-epochs", type=int, default=JOINT.epochs, help="epochs per (model, encoding) for the joint step")
-    parser.add_argument("--continual-epochs", type=int, default=CONTINUAL.epochs, help="epochs per phase for the finetune/replay/ewc steps")
+    parser.add_argument("--continual-epochs", type=int, default=CONTINUAL.epochs, help="epochs per phase for the finetune/replay/ewc/lwf steps")
     parser.add_argument(
         "--devices",
         nargs="+",
         type=int,
-        help="CUDA device ids for the joint/finetune/replay/ewc steps; the first is used (default: first visible GPU)",
+        help="CUDA device ids for the joint/finetune/replay/ewc/lwf steps; the first is used (default: first visible GPU)",
     )
     parser.add_argument(
         "--mlflow-uri",
-        help="MLflow tracking URI for the joint/finetune/replay/ewc steps (default: MLFLOW_TRACKING_URI, DB_URL, or local)",
+        help="MLflow tracking URI for the joint/finetune/replay/ewc/lwf steps (default: MLFLOW_TRACKING_URI, DB_URL, or local)",
     )
     parser.add_argument(
         "--mlflow-artifact-root",
@@ -80,7 +80,7 @@ def parse_args():
     parser.add_argument(
         "--continual-mlflow-experiment",
         default=CONTINUAL.mlflow_experiment,
-        help="MLflow experiment for the finetune/replay/ewc steps",
+        help="MLflow experiment for the finetune/replay/ewc/lwf steps",
     )
     parser.add_argument(
         "--continual-init-from-hpo",

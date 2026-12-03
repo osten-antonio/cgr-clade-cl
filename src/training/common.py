@@ -98,7 +98,7 @@ class Trainer:
         self, model_name, encoding, train_ds, count_ds, val_ds, num_clades, beta, hp,
         *, seed, epochs, last_k, workers, device, ckpt_every, resume_path,
         hf_repo=None, ckpt_dir=None, checkpoint=True, identity_extra=(), init_state=None,
-        extra_loss_fn=None,
+        extra_loss_fn=None, batch_loss_fn=None,
     ):
         self.model_name, self.encoding, self.hp = model_name, encoding, hp
         self.seed, self.epochs, self.last_k = seed, epochs, last_k
@@ -107,6 +107,7 @@ class Trainer:
         self.resume_path = resume_path
         self.identity_extra = identity_extra
         self.extra_loss_fn = extra_loss_fn
+        self.batch_loss_fn = batch_loss_fn
         self.identity = (model_name, encoding, hp, seed, num_clades, *identity_extra)
 
         torch.manual_seed(seed)
@@ -156,12 +157,17 @@ class Trainer:
         return self.optimizer.param_groups[0]["lr"]
 
     def step(self, x, y):
-        """One mini-batch; returns the (unweighted) loss value."""
+        """One mini-batch; returns the supervised loss value."""
         self.model.train()
         x, y = x.to(self.device, non_blocking=True), y.to(self.device, non_blocking=True)
         self.optimizer.zero_grad(set_to_none=True)
-        batch_loss = self.loss(self.model(x), y)
-        loss = batch_loss + (self.extra_loss_fn(self.model) if self.extra_loss_fn is not None else 0.0)
+        logits = self.model(x)
+        batch_loss = self.loss(logits, y)
+        loss = batch_loss
+        if self.extra_loss_fn is not None:
+            loss = loss + self.extra_loss_fn(self.model)
+        if self.batch_loss_fn is not None:
+            loss = loss + self.batch_loss_fn(logits, x, y)
         loss.backward()
         nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
         self.optimizer.step()

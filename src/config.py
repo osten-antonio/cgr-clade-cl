@@ -82,7 +82,7 @@ class ContinualConfig:
     """Continual training through the yearly phases (src/training/continual.py)."""
 
     encodings: tuple[str, ...] = ENCODINGS
-    strategies: tuple[str, ...] = ("finetune", "replay", "ewc")
+    strategies: tuple[str, ...] = ("finetune", "replay", "ewc", "lwf")
     epochs: int = EPOCHS  # per phase
     last_k: int = LAST_K
     seed: int = SEED
@@ -92,6 +92,8 @@ class ContinualConfig:
     buffer_size: int = 2000
     ewc_lambda: float = 5000.0
     ewc_gamma: float = 1.0  # Online EWC decay (1.0 = cumulative Fisher)
+    lwf_lambda: float = 1.0
+    lwf_temp: float = 2.0
     workers: int = WORKERS
     ckpt_every: int = 5
     # start phase 2020 from the HPO-winning weights instead of retraining it

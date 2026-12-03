@@ -2,11 +2,12 @@
 
 Like joint training, the models of one encoding stay resident together and share a
 single epoch loop per phase; only the classifier head is rebuilt between phases.
-Two independent strategies (plus EWC):
+Four continual strategies:
 
     finetune  train on the current phase only (lower bound)
     replay    current phase + a class-balanced random buffer of real earlier images
     ewc       current phase + Online Elastic Weight Consolidation penalty on past weights
+    lwf       current phase + Learning without Forgetting distillation on old-class logits
 
 After every phase the model is scored on the test splits of all phases so far,
 restricted to the clades seen so far (StageTracker: average incremental macro-F1,
@@ -35,7 +36,7 @@ from data import joint_dataset, label_index, load_stage, make_loader, phases
 from monitor import StageTracker, evaluate, tracking
 from training import common
 
-STRATEGIES = ("finetune", "replay", "ewc")
+STRATEGIES = ("finetune", "replay", "ewc", "lwf")
 
 
 def arrival_labels(data_dir, phase_list):
@@ -142,6 +143,40 @@ def make_ewc_loss(fisher, star, ewc_lambda, device):
     return penalty
 
 
+def make_lwf_loss(
+    model_name, encoding, teacher_state, n_old, lwf_lambda, lwf_temp, device, cb_sample_weights=None
+):
+    """Build an LwF distillation closure anchored on the frozen previous-phase model."""
+    teacher = common.MODELS[model_name](
+        num_classes=n_old, positional=encoding == "pfcgr"
+    ).to(device)
+    teacher.load_state_dict(teacher_state)
+    teacher.eval()
+    for p in teacher.parameters():
+        p.requires_grad_(False)
+    sample_w = (
+        torch.as_tensor(cb_sample_weights, dtype=torch.float32, device=device)
+        if cb_sample_weights is not None
+        else None
+    )
+
+    def distill(logits, x, y):
+        with torch.no_grad():
+            teacher_logits = teacher(x)
+        student_old = logits[:, :n_old]
+        log_p = F.log_softmax(student_old / lwf_temp, dim=1)
+        q = F.softmax(teacher_logits / lwf_temp, dim=1)
+        if sample_w is None:
+            kd = F.kl_div(log_p, q, reduction="batchmean") * (lwf_temp ** 2)
+        else:
+            per_sample = F.kl_div(log_p, q, reduction="none").sum(dim=1) * (lwf_temp ** 2)
+            w = sample_w[y]
+            kd = (per_sample * w).sum() / w.sum().clamp_min(1e-12)
+        return lwf_lambda * kd
+
+    return distill
+
+
 def _mlflow_run(client, experiment_id, job, run_id):
     """Reuse the run of an interrupted job when the server still has it, else start a new one."""
     if client is None:
@@ -161,6 +196,7 @@ def _mlflow_run(client, experiment_id, job, run_id):
         "strategy": job["strategy"], "model": job["model"], "encoding": job["encoding"],
         "epochs_per_phase": job["epochs"], "buffer_size": job["buffer_size"], "seed": job["seed"],
         "ewc_lambda": job["ewc_lambda"], "ewc_gamma": job["ewc_gamma"],
+        "lwf_lambda": job["lwf_lambda"], "lwf_temp": job["lwf_temp"],
         "beta": job["beta"], "subset_frac": job["subset_frac"], "phases": ",".join(job["phases"]),
         **{f"hp.{key}": value for key, value in job["hp"].items()},
     }
@@ -185,7 +221,7 @@ def prepare_job(job, client, experiment_id, labels_per_phase=None):
     hpo_value = float(hpo_ckpt["val_macro_f1"]) if hpo_ckpt and "val_macro_f1" in hpo_ckpt else None
     identity = (
         strategy, model_name, encoding, job["hp"], job["seed"], epochs, job["buffer_size"],
-        job["ewc_lambda"], job["ewc_gamma"],
+        job["ewc_lambda"], job["ewc_gamma"], job["lwf_lambda"], job["lwf_temp"],
         job["beta"], job["subset_frac"], tuple(phase_list), init_kind, hpo_value,
     )
 
@@ -228,6 +264,8 @@ def finalize_job(ctx, labels_per_phase):
         "epochs_per_phase": job["epochs"], "buffer_size": job["buffer_size"] if strategy == "replay" else 0,
         "ewc_lambda": job["ewc_lambda"] if strategy == "ewc" else 0.0,
         "ewc_gamma": job["ewc_gamma"] if strategy == "ewc" else 1.0,
+        "lwf_lambda": job["lwf_lambda"] if strategy == "lwf" else 0.0,
+        "lwf_temp": job["lwf_temp"] if strategy == "lwf" else 2.0,
         "seed": job["seed"], "phases": list(job["phases"]), "labels": labels_per_phase[-1],
         "history": ctx["history"], "stages": ctx["tracker"].updates, "weights": weights,
     }
@@ -323,6 +361,14 @@ def run_group(group, client=None, experiment_id=None):
                     if strategy == "ewc" and ctx["ewc_fisher"] is not None
                     else None
                 )
+                batch_loss_fn = (
+                    make_lwf_loss(
+                        job["model"], encoding, ctx["state"], len(labels_per_phase[t - 1]),
+                        job["lwf_lambda"], job["lwf_temp"], job["device"],
+                    )
+                    if strategy == "lwf" and t > 0 and ctx["state"] is not None
+                    else None
+                )
                 trainer = common.Trainer(
                     job["model"], encoding, ConcatDataset(parts), parts, val_ds, len(labels), job["beta"], hp,
                     seed=job["seed"], epochs=epochs, last_k=job["last_k"], workers=workers, device=job["device"],
@@ -331,6 +377,7 @@ def run_group(group, client=None, experiment_id=None):
                     identity_extra=ctx["identity"][:1] + (phase,) + ctx["identity"][5:],
                     init_state=ctx["state"],
                     extra_loss_fn=extra_loss_fn,
+                    batch_loss_fn=batch_loss_fn,
                 )
                 model = trainer.model
                 f1s = trainer.f1s
@@ -435,6 +482,8 @@ def run(
     buffer_size=CONTINUAL.buffer_size,
     ewc_lambda=CONTINUAL.ewc_lambda,
     ewc_gamma=CONTINUAL.ewc_gamma,
+    lwf_lambda=CONTINUAL.lwf_lambda,
+    lwf_temp=CONTINUAL.lwf_temp,
     subset_frac=CONTINUAL.subset_frac,
     seed=CONTINUAL.seed,
     workers=CONTINUAL.workers,
@@ -488,6 +537,7 @@ def run(
                         "data_dir": Path(data_dir), "phases": tuple(phase_list), "epochs": int(epochs),
                         "last_k": max(1, int(last_k)), "buffer_size": int(buffer_size),
                         "ewc_lambda": float(ewc_lambda), "ewc_gamma": float(ewc_gamma),
+                        "lwf_lambda": float(lwf_lambda), "lwf_temp": float(lwf_temp),
                         "subset_frac": float(subset_frac), "seed": int(seed), "workers": int(workers),
                         "ckpt_every": max(1, int(ckpt_every)), "device": device, "hf_repo": hf_repo,
                         "init_from_hpo": bool(init_from_hpo),
@@ -522,7 +572,7 @@ def run(
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Continual training (fine-tuning / replay / EWC) with the winning HPO configs")
+    parser = argparse.ArgumentParser(description="Continual training (fine-tuning / replay / EWC / LwF) with the winning HPO configs")
     parser.add_argument("--strategies", nargs="+", choices=STRATEGIES, default=list(CONTINUAL.strategies))
     parser.add_argument("--models", nargs="+", choices=common.MODELS, help="architectures (default: every hpo_{model}.json)")
     parser.add_argument("--encodings", nargs="+", choices=ENCODINGS, help="encodings to train (default: both)")
@@ -535,6 +585,8 @@ def parse_args():
     parser.add_argument("--buffer-size", type=int, default=CONTINUAL.buffer_size, help="replay images in total")
     parser.add_argument("--ewc-lambda", type=float, default=CONTINUAL.ewc_lambda, help="EWC regularization strength")
     parser.add_argument("--ewc-gamma", type=float, default=CONTINUAL.ewc_gamma, help="Online EWC Fisher decay factor")
+    parser.add_argument("--lwf-lambda", type=float, default=CONTINUAL.lwf_lambda, help="LwF distillation loss weight")
+    parser.add_argument("--lwf-temp", type=float, default=CONTINUAL.lwf_temp, help="LwF distillation softmax temperature")
     parser.add_argument("--subset-frac", type=float, default=CONTINUAL.subset_frac)
     parser.add_argument("--seed", type=int, default=CONTINUAL.seed)
     parser.add_argument("--workers", type=int, default=CONTINUAL.workers, help="DataLoader workers")
