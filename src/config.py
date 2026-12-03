@@ -125,8 +125,27 @@ class EwcTuneConfig:
     out: Path = META_DIR / "ewc_tune.json"
 
 
+@dataclass(frozen=True)
+class LwfTuneConfig:
+    """LwF lambda grid search across continual phases (src/tuning/lwf_tune.py)."""
+
+    encodings: tuple[str, ...] = ENCODINGS
+    lambdas: tuple[float, ...] = (0.0, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0)
+    temp: float = 2.0
+    seeds: tuple[int, ...] = (SEED, SEED + 1)
+    epochs: int = 10
+    last_k: int = LAST_K
+
+    batch_size: int = 256
+    lr: float = 3e-4
+    subset_frac: float = 0.1
+    workers: int = WORKERS
+    out: Path = META_DIR / "lwf_tune.json"
+
+
 CB = CbTuneConfig()
 HPO = HpoConfig()
 JOINT = JointConfig()
 CONTINUAL = ContinualConfig()
 EWC_TUNE = EwcTuneConfig()
+LWF_TUNE = LwfTuneConfig()
