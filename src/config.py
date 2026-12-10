@@ -90,7 +90,7 @@ class ContinualConfig:
     # total replay images, split equally over the clades seen so far (iCaRL budget, §4.6);
     # fixed in advance because it cannot be tuned on one stage
     buffer_size: int = 2000
-    ewc_lambda: float = 10000.0
+    ewc_lambda: float = 500.0
     ewc_gamma: float = 1.0  # Online EWC decay (1.0 = cumulative Fisher)
     lwf_lambda: float = 1.0
     lwf_temp: float = 2.0
@@ -114,7 +114,7 @@ class EwcTuneConfig:
     encodings: tuple[str, ...] = ENCODINGS
     lambdas: tuple[float, ...] = (0.0, 10.0, 100.0, 500.0, 1000.0, 5000.0, 10000.0)
     gamma: float = 1.0
-    seeds: tuple[int, ...] = (SEED, SEED + 1)
+    seeds: tuple[int, ...] = (SEED, SEED + 1, SEED + 2)
     epochs: int = 10
     last_k: int = LAST_K
 
@@ -132,7 +132,7 @@ class LwfTuneConfig:
     encodings: tuple[str, ...] = ENCODINGS
     lambdas: tuple[float, ...] = (0.0, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0)
     temp: float = 2.0
-    seeds: tuple[int, ...] = (SEED, SEED + 1)
+    seeds: tuple[int, ...] = (SEED, SEED + 1, SEED + 2)
     epochs: int = 10
     last_k: int = LAST_K
 

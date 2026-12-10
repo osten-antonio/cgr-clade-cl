@@ -27,23 +27,27 @@ from training.continual import arrival_labels, make_ewc_loss, update_fisher
 from tuning.toy_model import TOY_MODELS
 
 
-def _compute_fisher_tensors(model, x_tr, y_tr, batch_size):
-    """Diagonal Fisher Information Matrix directly over device-resident tensors."""
+def _compute_fisher_tensors(model, x_tr, y_tr, batch_size, seed=SEED):
+    """Diagonal empirical Fisher Information Matrix over device-resident tensors."""
     was_training = model.training
     model.eval()
     device = x_tr.device
     fisher = {n: torch.zeros_like(p, device="cpu") for n, p in model.named_parameters() if p.requires_grad}
     total = len(y_tr)
+    gen = torch.Generator(device=device)
+    gen.manual_seed(seed)
+    perm = torch.randperm(total, generator=gen, device=device)
     for i in range(0, total, batch_size):
-        xb, yb = x_tr[i : i + batch_size], y_tr[i : i + batch_size]
+        idx = perm[i : i + batch_size]
+        xb, yb = x_tr[idx], y_tr[idx]
         model.zero_grad(set_to_none=True)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
-            loss = F.cross_entropy(model(xb), yb)
+            logits = model(xb)
+        loss = F.cross_entropy(logits.float(), yb, reduction="sum")
         loss.backward()
-        bs = len(yb)
         for n, p in model.named_parameters():
             if p.requires_grad and p.grad is not None:
-                fisher[n] += (p.grad.detach().cpu() ** 2) * bs
+                fisher[n] += p.grad.detach().cpu() ** 2
     model.train(was_training)
     denom = max(total, 1)
     return {n: t / denom for n, t in fisher.items()}
@@ -188,7 +192,7 @@ def tune_encoding(
         base_tracker = StageTracker()
         _eval_phase(base_tracker, m0, phase_list[0], val_by_phase[0], labels0, set(labels0), eval_batch_size, device)
         base_state = {k: v.detach().cpu().clone() for k, v in m0.state_dict().items()}
-        base_fisher = _compute_fisher_tensors(m0, x0_dev, y0_dev, eval_batch_size)
+        base_fisher = _compute_fisher_tensors(m0, x0_dev, y0_dev, batch_size, seed=seed)
         base_star = {n: p.detach().cpu().clone() for n, p in m0.named_parameters() if p.requires_grad}
         del m0, x0_dev, y0_dev
 
@@ -219,7 +223,7 @@ def tune_encoding(
                 stage = _eval_phase(tracker, phase_model, phase, val_by_phase[t], labels, new_clades, eval_batch_size, device)
 
                 if t < len(phase_list) - 1:
-                    new_fisher = _compute_fisher_tensors(phase_model, xt_dev, yt_dev, eval_batch_size)
+                    new_fisher = _compute_fisher_tensors(phase_model, xt_dev, yt_dev, batch_size, seed=seed + t)
                     fisher = update_fisher(fisher, new_fisher, gamma=gamma)
                     star = {n: p.detach().cpu().clone() for n, p in phase_model.named_parameters() if p.requires_grad}
                 state = {k: v.detach().cpu().clone() for k, v in phase_model.state_dict().items()}
