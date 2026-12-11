@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from results.classes import ContinualResult, ResultArchetype
+from results.classes import ContinualResult, JointResult, ResultArchetype
 
-RES_DIR = Path(__file__).resolve().parents[2] / "meta" / "results"
+RES_DIR = Path(__file__).resolve().parents[2] / "results"
 
 
 def load_result(path: str | Path) -> ResultArchetype:
@@ -20,11 +22,14 @@ def load_result(path: str | Path) -> ResultArchetype:
 
 
 def load_results(directory: str | Path = RES_DIR) -> list[ResultArchetype]:
-    """Load all ``*.json`` result files from ``directory`` sorted by filename."""
+    """Load all ``continual_*.json`` result files from ``directory`` sorted by filename.
+
+    ``joint_*.json`` reports have a different schema and are skipped.
+    """
     dir_path = Path(directory)
     if not dir_path.is_dir():
         raise FileNotFoundError(f"Results directory not found: {dir_path}")
-    return [load_result(path) for path in sorted(dir_path.glob("*.json"))]
+    return [load_result(path) for path in sorted(dir_path.glob("continual_*.json"))]
 
 
 def cleanup_results(directory: str | Path = RES_DIR) -> list[pd.DataFrame]:
@@ -55,8 +60,40 @@ def cleanup_results(directory: str | Path = RES_DIR) -> list[pd.DataFrame]:
 
     return dfs
 
+def load_joint_result(path: str | Path) -> list[JointResult]:
+    """Load a ``joint_{model}.json`` file (one entry per encoding) into ``JointResult`` objects."""
+    path = Path(path)
+    with path.open() as f:
+        data = json.load(f)
+    return [JointResult.from_dict(entry, source=path) for entry in data.values()]
+
+
+def load_joint_results(directory: str | Path = RES_DIR) -> list[JointResult]:
+    """Load all ``joint_*.json`` reports from ``directory`` sorted by filename."""
+    dir_path = Path(directory)
+    if not dir_path.is_dir():
+        raise FileNotFoundError(f"Results directory not found: {dir_path}")
+    return [r for path in sorted(dir_path.glob("joint_*.json")) for r in load_joint_result(path)]
+
+def joint_summary(directory: str | Path = RES_DIR) -> pd.DataFrame:
+    """One row per (model, encoding): overall val/test metrics and per-phase test macro-F1."""
+    rows = []
+    for res in load_joint_results(directory):
+        row: dict[str, Any] = {
+            "model": res.model,
+            "encoding": res.encoding,
+            "val_macro_f1": res.val["overall"]["macro_f1"],
+            "val_balanced_accuracy": res.val["overall"]["balanced_accuracy"],
+            "test_macro_f1": res.test["overall"]["macro_f1"],
+            "test_balanced_accuracy": res.test["overall"]["balanced_accuracy"],
+        }
+        for phase, m in res.test.get("per_phase", {}).items():
+            row[f"test_macro_f1_{phase}"] = m["macro_f1"]
+        rows.append(row)
+    return pd.DataFrame(rows).set_index(["model", "encoding"])
 
 if __name__ == "__main__":
+    print(f"Loading results from: {RES_DIR}")
     dfs = cleanup_results()
     for df in dfs:
         print(
@@ -65,3 +102,6 @@ if __name__ == "__main__":
             f"Encoding: {df.attrs['encoding']}"
         )
         print(df)
+
+    print("\nJoint training summary")
+    print(joint_summary().to_string())

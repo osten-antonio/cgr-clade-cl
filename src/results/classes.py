@@ -378,6 +378,52 @@ class LwfResult(ContinualResult):
         }
 
 
+@dataclass(frozen=True, kw_only=True)
+class JointResult:
+    """One joint-training report for a (model, encoding) pair."""
+
+    model: str
+    encoding: str
+    params: dict[str, Any]
+    hpo_value: float
+    beta: float
+    epochs: int
+    seed: int
+    num_classes: int
+    phases: list[str]
+    n_train: int
+    n_val: int
+    val_macro_f1: float
+    history: list[float]
+    val: dict[str, Any]
+    test: dict[str, Any]
+    weights: str | None = None
+    source: Path | None = None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any], *, source: Path | None = None) -> JointResult:
+        """Build from one encoding entry of a ``joint_{model}.json`` file."""
+        return cls(
+            model=data["model"],
+            encoding=data["encoding"],
+            params=dict(data["params"]),
+            hpo_value=float(data["hpo_value"]),
+            beta=float(data["beta"]),
+            epochs=int(data["epochs"]),
+            seed=int(data["seed"]),
+            num_classes=int(data["num_classes"]),
+            phases=[str(p) for p in data["phases"]],
+            n_train=int(data["n_train"]),
+            n_val=int(data["n_val"]),
+            val_macro_f1=float(data["val_macro_f1"]),
+            history=list(data.get("history", [])),
+            val=data["val"],
+            test=data["test"],
+            weights=data.get("weights"),
+            source=source,
+        )
+
+
 ResultArchetype = FinetuneResult | ReplayResult | EwcResult | LwfResult
 
 ARCHETYPES: dict[str, type[ContinualResult]] = {
