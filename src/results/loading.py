@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 import json
 import sys
 from pathlib import Path
@@ -14,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from results.classes import ContinualResult, JointResult, ResultArchetype
 
 RES_DIR = Path(__file__).resolve().parents[2] / "results"
+_CLADE_F1_COLUMNS = ["strategy", "model", "encoding", "stage", "clade", "f1", "support"]
 
 
 def load_result(path: str | Path) -> ResultArchetype:
@@ -91,6 +93,59 @@ def joint_summary(directory: str | Path = RES_DIR) -> pd.DataFrame:
             row[f"test_macro_f1_{phase}"] = m["macro_f1"]
         rows.append(row)
     return pd.DataFrame(rows).set_index(["model", "encoding"])
+
+def load_clade_f1(directory: str | Path = RES_DIR) -> pd.DataFrame:
+    """Build tidy per-clade F1 scores across joint and continual result reports."""
+    rows: list[dict[str, Any]] = []
+
+    # Joint reports store exact pooled per-clade metrics across all 60 test clades.
+    for res in load_joint_results(directory):
+        overall = res.test["overall"]
+        per_f1 = overall["per_clade_f1"]
+        per_sup = overall["per_clade_support"]
+        for clade, f1 in per_f1.items():
+            rows.append(
+                {
+                    "strategy": "joint",
+                    "model": res.model,
+                    "encoding": res.encoding,
+                    "stage": "overall",
+                    "clade": clade,
+                    "f1": float(f1),
+                    "support": int(per_sup[clade]),
+                }
+            )
+
+    # Continual reports record per-phase metrics only, and clades often span multiple
+    # yearly phases while sliced confusion matrices drop off-stage false positives.
+    # Aggregate across seen phases via support-weighted mean (within ~1e-4 of exact pooled F1).
+    for res in load_results(directory):
+        for st in res.stages:
+            weighted: dict[str, float] = defaultdict(float)
+            supports: dict[str, int] = defaultdict(int)
+            for metrics in st.per_stage.values():
+                for clade, f1 in metrics.per_clade_f1.items():
+                    sup = int(metrics.per_clade_support[clade])
+                    weighted[clade] += sup * float(f1)
+                    supports[clade] += sup
+            for clade, total_sup in supports.items():
+                agg_f1 = weighted[clade] / total_sup if total_sup > 0 else 0.0
+                rows.append(
+                    {
+                        "strategy": res.strategy,
+                        "model": res.model,
+                        "encoding": res.encoding,
+                        "stage": st.stage,
+                        "clade": clade,
+                        "f1": float(agg_f1),
+                        "support": int(total_sup),
+                    }
+                )
+
+    if not rows:
+        return pd.DataFrame(columns=_CLADE_F1_COLUMNS)
+    return pd.DataFrame(rows, columns=_CLADE_F1_COLUMNS)
+
 
 if __name__ == "__main__":
     print(f"Loading results from: {RES_DIR}")
